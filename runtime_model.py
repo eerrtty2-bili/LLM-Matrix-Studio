@@ -1,0 +1,1245 @@
+"""自包含 PyTorch 图执行模型（仅依赖 torch）。支持 MiniMind V4/V5 键名兼容与权重继承。"""
+from __future__ import annotations
+
+import copy
+import gc
+import math
+import os
+import re
+from pathlib import Path
+from collections import deque
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x):
+        return (self.weight * (x * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)).type_as(x))
+
+
+def precompute_freqs_cis(dim: int, end: int = 32768, rope_base: float = 1e6):
+    freqs = 1.0 / (rope_base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
+    t = torch.arange(end, device=freqs.device)
+    freqs = torch.outer(t, freqs).float()
+    freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1)
+    freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1)
+    return freqs_cos, freqs_sin
+
+
+def apply_rotary_pos_emb(q, k, cos, sin):
+    # q, k: [B, H, L, hd]; cos, sin: [L, hd] -> [1, 1, L, hd]
+    def rotate_half(x):
+        return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
+    c = cos[None, None, :, :].to(q.dtype)
+    s = sin[None, None, :, :].to(q.dtype)
+    return (q * c + rotate_half(q) * s).to(q.dtype), (k * c + rotate_half(k) * s).to(q.dtype)
+
+
+def repeat_kv(x, n_rep: int):
+    if n_rep == 1:
+        return x
+    b, h, s, d = x.shape
+    return x[:, :, None, :, :].expand(b, h, n_rep, s, d).reshape(b, h * n_rep, s, d)
+
+
+class Attention(nn.Module):
+    def __init__(self, hidden_size, num_heads, num_kv_heads, head_dim, use_qk_norm=True, rms_eps=1e-6, dropout=0.0):
+        super().__init__()
+        self.n_local_heads = num_heads
+        self.n_local_kv_heads = num_kv_heads
+        self.n_rep = num_heads // num_kv_heads
+        self.head_dim = head_dim
+        self.dropout = dropout
+        self.q_proj = nn.Linear(hidden_size, num_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_size, num_kv_heads * head_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_size, num_kv_heads * head_dim, bias=False)
+        self.o_proj = nn.Linear(num_heads * head_dim, hidden_size, bias=False)
+        if use_qk_norm:
+            self.q_norm = RMSNorm(head_dim, eps=rms_eps)
+            self.k_norm = RMSNorm(head_dim, eps=rms_eps)
+        else:
+            self.q_norm = None
+            self.k_norm = None
+
+    def forward(self, x, position_embeddings=None, attention_mask=None, rope_mode="rope"):
+        bsz, seq_len, _ = x.shape
+        xq = self.q_proj(x).view(bsz, seq_len, self.n_local_heads, self.head_dim).transpose(1, 2)
+        xk = self.k_proj(x).view(bsz, seq_len, self.n_local_kv_heads, self.head_dim).transpose(1, 2)
+        xv = self.v_proj(x).view(bsz, seq_len, self.n_local_kv_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm is not None:
+            # RMSNorm 在最后一维
+            xq = self.q_norm(xq)
+            xk = self.k_norm(xk)
+        if rope_mode != "nope" and position_embeddings is not None:
+            cos, sin = position_embeddings
+            xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
+        xk = repeat_kv(xk, self.n_rep)
+        xv = repeat_kv(xv, self.n_rep)
+        dp = self.dropout if self.training else 0.0
+        if attention_mask is None or bool(torch.all(attention_mask == 1)):
+            out = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=dp, is_causal=True)
+        else:
+            # bool mask: True 表示允许关注；避免触发展开成 float -inf 的慢速手写路径
+            causal = torch.ones((seq_len, seq_len), dtype=torch.bool, device=x.device).tril()
+            keep = attention_mask[:, None, None, :].bool() & causal[None, None, :, :]
+            out = F.scaled_dot_product_attention(xq, xk, xv, attn_mask=keep, dropout_p=dp)
+        out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        return self.o_proj(out)
+
+
+class FeedForward(nn.Module):
+    def __init__(self, hidden_size, intermediate_size, swiglu_clamp=True, gate_max=10.0, linear_max=10.0):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.clamp = swiglu_clamp
+        self.gate_max = gate_max
+        self.linear_min = -linear_max
+        self.linear_max = linear_max
+
+    def forward(self, x):
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if self.clamp:
+            gate = torch.clamp(gate, max=self.gate_max)
+            up = torch.clamp(up, min=self.linear_min, max=self.linear_max)
+        return self.down_proj(F.silu(gate) * up)
+
+
+class MoEFeedForward(nn.Module):
+    def __init__(self, hidden_size, num_experts, top_k, moe_inter, n_shared, shared_inter,
+                 swiglu_clamp=True, norm_topk_prob=True, router_aux_loss_coef=5e-4, seq_balance_coef=1e-4):
+        super().__init__()
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.n_shared = n_shared
+        self.norm_topk_prob = norm_topk_prob
+        self.router_aux_loss_coef = router_aux_loss_coef
+        self.seq_balance_coef = seq_balance_coef
+        self.gate = nn.Linear(hidden_size, num_experts, bias=False)
+        self.experts = nn.ModuleList([
+            FeedForward(hidden_size, moe_inter, swiglu_clamp) for _ in range(num_experts)
+        ])
+        if n_shared > 0:
+            self.shared_experts = nn.ModuleList([
+                FeedForward(hidden_size, shared_inter, swiglu_clamp) for _ in range(n_shared)
+            ])
+        else:
+            self.shared_experts = None
+        self.aux_loss = None
+        self.seq_balance_loss = None
+
+    def forward(self, x):
+        bsz, seq_len, hidden_dim = x.shape
+        x_flat = x.view(-1, hidden_dim)
+        gate_logits = self.gate(x_flat)
+        scores = F.softmax(torch.sqrt(F.softplus(gate_logits)), dim=-1)
+        topk_weight, topk_idx = torch.topk(scores, k=self.top_k, dim=-1, sorted=False)
+        if self.norm_topk_prob:
+            topk_weight = topk_weight / (topk_weight.sum(dim=-1, keepdim=True) + 1e-20)
+        y = torch.zeros_like(x_flat)
+        for i, expert in enumerate(self.experts):
+            mask = (topk_idx == i)
+            if mask.any():
+                token_idx = mask.any(dim=-1).nonzero().flatten()
+                weight = topk_weight[mask].view(-1, 1)
+                y.index_add_(0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype))
+        if self.shared_experts is not None:
+            for shared_expert in self.shared_experts:
+                y = y + shared_expert(x_flat)
+        if self.training and self.router_aux_loss_coef > 0:
+            load = F.one_hot(topk_idx, self.num_experts).float().mean(0)
+            self.aux_loss = (load * scores.mean(0)).sum() * self.num_experts * self.router_aux_loss_coef
+        else:
+            self.aux_loss = scores.new_zeros(())
+        if self.training and self.seq_balance_coef > 0:
+            per_seq_load = F.one_hot(topk_idx, self.num_experts).float()
+            seq_std = per_seq_load.std(dim=1).mean()
+            self.seq_balance_loss = seq_std * self.seq_balance_coef * self.num_experts
+        else:
+            self.seq_balance_loss = scores.new_zeros(())
+        return y.view(bsz, seq_len, hidden_dim)
+
+
+class HashRoutedFFN(nn.Module):
+    def __init__(self, hidden_size, num_experts, moe_inter, n_shared, shared_inter, swiglu_clamp=True):
+        super().__init__()
+        self.num_experts = num_experts
+        self.n_shared = n_shared
+        self.experts = nn.ModuleList([
+            FeedForward(hidden_size, moe_inter, swiglu_clamp) for _ in range(num_experts)
+        ])
+        if n_shared > 0:
+            self.shared_experts = nn.ModuleList([
+                FeedForward(hidden_size, shared_inter, swiglu_clamp) for _ in range(n_shared)
+            ])
+        else:
+            self.shared_experts = None
+        self.aux_loss = None
+        self.seq_balance_loss = None
+
+    def forward(self, x, token_ids=None):
+        bsz, seq_len, hidden_dim = x.shape
+        x_flat = x.view(-1, hidden_dim)
+        if token_ids is not None:
+            expert_idx = (token_ids.view(-1) % self.num_experts).long()
+        else:
+            expert_idx = (x_flat.float().sum(dim=-1).abs().long() % self.num_experts)
+        y = torch.zeros_like(x_flat)
+        for i, expert in enumerate(self.experts):
+            mask = (expert_idx == i)
+            if mask.any():
+                token_idx = mask.nonzero().flatten()
+                y.index_add_(0, token_idx, expert(x_flat[token_idx]).to(y.dtype))
+        if self.shared_experts is not None:
+            for shared_expert in self.shared_experts:
+                y = y + shared_expert(x_flat)
+        self.aux_loss = y.new_zeros(())
+        self.seq_balance_loss = y.new_zeros(())
+        return y.view(bsz, seq_len, hidden_dim)
+
+
+class CrossAttnAdapter(nn.Module):
+    def __init__(self, hidden_size, context_dim, num_heads=8, gate_init=0.0, rms_eps=1e-6):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.norm_q = RMSNorm(hidden_size, eps=rms_eps)
+        self.norm_kv = RMSNorm(context_dim, eps=rms_eps)
+        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.k_proj = nn.Linear(context_dim, hidden_size, bias=False)
+        self.v_proj = nn.Linear(context_dim, hidden_size, bias=False)
+        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.gate = nn.Parameter(torch.tensor(float(gate_init)))
+
+    def forward(self, x, context):
+        if context is None:
+            return x
+        bsz, seq_len, _ = x.shape
+        ctx_len = context.shape[1]
+        q = self.q_proj(self.norm_q(x)).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        c = self.norm_kv(context)
+        k = self.k_proj(c).view(bsz, ctx_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(c).view(bsz, ctx_len, self.num_heads, self.head_dim).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        out = self.o_proj(out.transpose(1, 2).contiguous().view(bsz, seq_len, -1))
+        return x + torch.tanh(self.gate) * out
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, layer_cfg):
+        super().__init__()
+        d = layer_cfg["hidden_size"]
+        self.layer_id = layer_cfg.get("exec_index", 0)
+        self.ffn_type = layer_cfg["ffn_type"]
+        self.rope_mode = layer_cfg.get("rope_mode", "rope")
+        self.self_attn = Attention(
+            d, layer_cfg["num_attention_heads"], layer_cfg["num_key_value_heads"],
+            layer_cfg["head_dim"], layer_cfg.get("use_qk_norm", True),
+            layer_cfg.get("rms_norm_eps", 1e-6), layer_cfg.get("dropout", 0.0),
+        )
+        self.input_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6))
+        self.post_attention_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6))
+        clamp = layer_cfg.get("swiglu_clamp", True)
+        if self.ffn_type == "dense":
+            self.mlp = FeedForward(d, layer_cfg["intermediate_size"], clamp)
+        elif self.ffn_type == "hash_moe":
+            self.mlp = HashRoutedFFN(d, layer_cfg["num_experts"], layer_cfg["moe_intermediate_size"],
+                                     layer_cfg["n_shared_experts"], layer_cfg["shared_expert_intermediate_size"], clamp)
+        else:
+            self.mlp = MoEFeedForward(
+                d, layer_cfg["num_experts"], layer_cfg["num_experts_per_tok"], layer_cfg["moe_intermediate_size"],
+                layer_cfg["n_shared_experts"], layer_cfg["shared_expert_intermediate_size"], clamp,
+            )
+        if layer_cfg.get("ctx_dim") is not None:
+            self.cross_attn = CrossAttnAdapter(d, layer_cfg["ctx_dim"], layer_cfg.get("ctx_heads", 8),
+                                              layer_cfg.get("ctx_gate_init", 0.0), layer_cfg.get("rms_norm_eps", 1e-6))
+        else:
+            self.cross_attn = None
+
+    def forward(self, x, position_embeddings, attention_mask=None, token_ids=None, ctx=None):
+        x = x + self.self_attn(self.input_layernorm(x), position_embeddings, attention_mask, self.rope_mode)
+        if self.cross_attn is not None and ctx is not None:
+            x = self.cross_attn(x, ctx)
+        h = self.post_attention_layernorm(x)
+        if isinstance(self.mlp, HashRoutedFFN):
+            x = x + self.mlp(h, token_ids=token_ids)
+        else:
+            x = x + self.mlp(h)
+        return x
+
+
+class EncoderBlock(nn.Module):
+    def __init__(self, dim, num_heads, mlp_ratio=4.0):
+        super().__init__()
+        mlp_dim = int(dim * mlp_ratio)
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=True)
+        self.proj = nn.Linear(dim, dim, bias=True)
+        self.norm2 = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, mlp_dim, bias=True)
+        self.fc2 = nn.Linear(mlp_dim, dim, bias=True)
+        self.num_heads = num_heads
+
+    def forward(self, x):
+        b, s, e = x.shape
+        qkv = self.qkv(self.norm1(x)).view(b, s, 3, self.num_heads, e // self.num_heads).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        x = x + self.proj(o.transpose(1, 2).contiguous().view(b, s, e))
+        x = x + self.fc2(F.gelu(self.fc1(self.norm2(x))))
+        return x
+
+
+class VisionTower(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        e = cfg["embed_dim"]
+        p = cfg["patch_size"]
+        self.patch_size = p
+        self.embed_dim = e
+        self.include_cls = cfg.get("include_cls", False)
+        npatch = max(1, (cfg["img_size"] // p) ** 2)
+        npos = npatch + (1 if self.include_cls else 0)
+        self.patch_embed = nn.Conv2d(3, e, kernel_size=p, stride=p)
+        self.pos_embed = nn.Parameter(torch.randn(1, npos, e) * 0.02)
+        if self.include_cls:
+            self.cls_token = nn.Parameter(torch.zeros(1, 1, e))
+        else:
+            self.cls_token = None
+        self.blocks = nn.ModuleList([EncoderBlock(e, cfg["num_heads"], 4.0) for _ in range(cfg["depth"])])
+        self.norm = nn.LayerNorm(e)
+        self.projector = nn.Sequential(
+            nn.Linear(e, cfg["proj_hidden"]), nn.GELU(), nn.Linear(cfg["proj_hidden"], cfg["projector_out"])
+        )
+
+    def forward(self, pixel_values):
+        x = self.patch_embed(pixel_values).flatten(2).transpose(1, 2)  # [B, N, E]
+        if self.include_cls:
+            cls = self.cls_token.expand(x.shape[0], -1, -1).to(x.dtype)
+            x = torch.cat([cls, x], dim=1)
+        if x.shape[1] != self.pos_embed.shape[1]:
+            cls_part = self.pos_embed[:, :1] if self.include_cls else None
+            patch_part = self.pos_embed[:, 1:] if self.include_cls else self.pos_embed
+            patch_part = F.interpolate(patch_part.transpose(1, 2), size=x.shape[1] - (1 if self.include_cls else 0), mode="linear", align_corners=False).transpose(1, 2)
+            pos = torch.cat([cls_part, patch_part], dim=1) if cls_part is not None else patch_part
+        else:
+            pos = self.pos_embed
+        x = x + pos.to(x.dtype)
+        for blk in self.blocks:
+            x = blk(x)
+        x = self.norm(x)
+        return self.projector(x)
+
+
+class AudioTower(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        e = cfg["d_model"]
+        self.n_mels = cfg["n_mels"]
+        self.downsample = cfg["downsample"]
+        self.conv = nn.Conv1d(self.n_mels, e, kernel_size=3, stride=self.downsample, padding=1)
+        self.conv_norm = nn.LayerNorm(e)
+        self.blocks = nn.ModuleList([EncoderBlock(e, cfg["num_heads"], 4.0) for _ in range(cfg["depth"])])
+        self.norm = nn.LayerNorm(e)
+        self.projector = nn.Sequential(
+            nn.Linear(e, cfg["proj_hidden"]), nn.GELU(), nn.Linear(cfg["proj_hidden"], cfg["projector_out"])
+        )
+
+    def forward(self, audio_mel):
+        # audio_mel: [B, n_mels, T] 或 [B, T, n_mels]（自动识别）
+        if audio_mel.shape[1] != self.n_mels and audio_mel.shape[-1] == self.n_mels:
+            audio_mel = audio_mel.transpose(1, 2)
+        x = self.conv(audio_mel).transpose(1, 2)  # [B, T', E]
+        x = self.conv_norm(x)
+        e = x.shape[-1]
+        s = x.shape[1]
+        pos = torch.arange(s, device=x.device, dtype=torch.float32).unsqueeze(1)
+        div = torch.exp(torch.arange(0, e, 2, device=x.device, dtype=torch.float32) * (-math.log(10000.0) / e))
+        pe = torch.zeros(1, s, e, device=x.device, dtype=torch.float32)
+        pe[0, :, 0::2] = torch.sin(pos * div)
+        pe[0, :, 1::2] = torch.cos(pos * div[: pe[0, :, 1::2].shape[1]])
+        x = x + pe.to(x.dtype)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.projector(self.norm(x))
+
+
+class MTPModule(nn.Module):
+    def __init__(self, hidden_size, depth, rms_eps=1e-6):
+        super().__init__()
+        self.depth = depth
+        self.mtp_proj = nn.Linear(hidden_size, hidden_size * depth, bias=False)
+        self.mtp_norm = RMSNorm(hidden_size, eps=rms_eps)
+
+    def forward(self, hidden_states, embed_tokens_weight):
+        b, s, h = hidden_states.shape
+        mtp_hidden = self.mtp_proj(self.mtp_norm(hidden_states))
+        mtp_hidden = mtp_hidden.view(b, s, self.depth, h).permute(2, 0, 1, 3).contiguous().view(b * self.depth, s, h)
+        return F.linear(mtp_hidden, embed_tokens_weight)
+
+
+class AddMerge(nn.Module):
+    def __init__(self, dim_a, dim_b, scale_a=1.0, scale_b=1.0, auto_project=True):
+        super().__init__()
+        self.scale_a = scale_a
+        self.scale_b = scale_b
+        self.proj_b = nn.Linear(dim_b, dim_a, bias=False) if (auto_project and dim_a != dim_b) else None
+
+    def forward(self, a, b):
+        if b is None:
+            return a
+        if self.proj_b is not None:
+            b = self.proj_b(b)
+        return self.scale_a * a + self.scale_b * b
+
+
+class TokenConcatInject(nn.Module):
+    def __init__(self, dim_main, dim_prefix, position="prepend", project_dim=True):
+        super().__init__()
+        self.position = position
+        self.proj_prefix = nn.Linear(dim_prefix, dim_main, bias=False) if (project_dim and dim_main != dim_prefix) else None
+
+    def forward(self, main, prefix):
+        if prefix is None:
+            return main
+        if self.proj_prefix is not None:
+            prefix = self.proj_prefix(prefix)
+        if self.position == "prepend":
+            return torch.cat([prefix, main], dim=1)
+        return torch.cat([main, prefix], dim=1)
+
+
+class FusionModule(nn.Module):
+    """多输入端口融合器：自动维度投影与序列位置对齐，支持 sum/mean/weighted/concat_proj 及多路 ctx 拼接。"""
+
+    def __init__(self, plan):
+        super().__init__()
+        self.kind = plan["kind"]
+        self.mode = plan.get("mode") or "sum"
+        self.out_dim = plan["out_dim"]
+        self.n_in = len(plan["inputs"])
+        self.input_dims_list = [int(x["dim"]) for x in plan["inputs"]]
+        if self.kind == "ctx_concat":
+            self.ctx_proj = nn.ModuleList([
+                nn.Linear(x["dim"], self.out_dim, bias=False) if x["dim"] != self.out_dim else nn.Identity()
+                for x in plan["inputs"]
+            ])
+        elif self.mode == "concat_proj":
+            sum_d = sum(x["dim"] for x in plan["inputs"])
+            self.concat_proj = nn.Linear(sum_d, self.out_dim, bias=False)
+        else:
+            self.proj = nn.ModuleList([
+                nn.Linear(x["dim"], self.out_dim, bias=False) if x["dim"] != self.out_dim else nn.Identity()
+                for x in plan["inputs"]
+            ])
+            if self.mode == "weighted":
+                self.mix_weights = nn.Parameter(torch.zeros(self.n_in))
+
+    @staticmethod
+    def _align_seq(x, L_ref, plen_ref, slen_ref, plen_x, slen_x):
+        if x.shape[1] == L_ref:
+            return x
+        s_start = plen_x
+        s_end = x.shape[1] - slen_x if slen_x > 0 else x.shape[1]
+        body = x[:, s_start:s_end, :] if s_end > s_start else x[:, :0, :]
+        b_start = plen_ref
+        b_end = L_ref - slen_ref if slen_ref > 0 else L_ref
+        if b_end <= b_start:
+            b_start, b_end = 0, L_ref
+        L_body = max(1, b_end - b_start)
+        out = torch.zeros((x.shape[0], L_ref, x.shape[-1]), dtype=x.dtype, device=x.device)
+        take = min(body.shape[1], L_body)
+        if take > 0:
+            out[:, b_end - take:b_end, :] = body[:, -take:, :]
+        return out
+
+    def forward(self, items):
+        # items: [(tensor_or_None, plen_x, slen_x), ...] 与 plan['inputs'] 一一对应
+        if self.kind == "ctx_concat":
+            ctxs = []
+            for i, (x, _pl, _sl) in enumerate(items):
+                if x is not None:
+                    ctxs.append(self.ctx_proj[i](x))
+            if not ctxs:
+                return None
+            return torch.cat(ctxs, dim=1)
+
+        valid = [(i, x, pl, sl) for i, (x, pl, sl) in enumerate(items) if x is not None]
+        if not valid:
+            return None
+        if self.mode == "concat_proj":
+            bsz = valid[0][1].shape[0]
+            L_ref = valid[0][1].shape[1]
+            plen_ref, slen_ref = valid[0][2], valid[0][3]
+            vmap = {v[0]: v for v in valid}
+            input_dims = self.input_dims_list
+            aligned = []
+            for i in range(self.n_in):
+                v = vmap.get(i)
+                if v is None:
+                    aligned.append(torch.zeros((bsz, L_ref, input_dims[i]), dtype=valid[0][1].dtype, device=valid[0][1].device))
+                else:
+                    aligned.append(self._align_seq(v[1], L_ref, plen_ref, slen_ref, v[2], v[3]))
+            return self.concat_proj(torch.cat(aligned, dim=-1))
+
+        weights = torch.softmax(self.mix_weights, dim=0) if self.mode == "weighted" else None
+        acc = None
+        for idx, (x, pl, sl) in enumerate(items):
+            if x is None:
+                continue
+            px = self.proj[idx](x)
+            acc0 = valid[0][1]
+            # 以第一条非空支路的实际长度与参考 plen 对齐
+            L_ref = acc0.shape[1]
+            plen_ref, slen_ref = valid[0][2], valid[0][3]
+            px = self._align_seq(px, L_ref, plen_ref, slen_ref, pl, sl)
+            if weights is not None:
+                px = px * weights[idx].to(px.dtype)
+            acc = px if acc is None else (acc + px)
+        if self.mode == "mean":
+            acc = acc / max(1, len(valid))
+        return acc
+
+
+class MotionBridge(nn.Module):
+    def __init__(self, hidden_size, bridge_dim=64, num_motion_channels=9, num_emotions=16):
+        super().__init__()
+        self.bridge_dim = bridge_dim
+        self.bridge_proj = nn.Linear(hidden_size, bridge_dim, bias=False)
+        self.gru = nn.GRU(bridge_dim, bridge_dim, num_layers=1, batch_first=True)
+        self.head_motion = nn.Linear(bridge_dim, num_motion_channels)
+        self.head_emotion = nn.Linear(bridge_dim, num_emotions)
+
+    def forward(self, x):
+        b = self.bridge_proj(x)
+        t, _ = self.gru(b)
+        return {
+            "bridge_features": b,
+            "motion": torch.tanh(self.head_motion(t)),
+            "emotion_logits": self.head_emotion(t),
+        }
+
+
+def _safe_key(nid, used):
+    base = "n_" + re.sub(r"[^0-9a-zA-Z_]", "_", str(nid))
+    k = base
+    i = 1
+    while k in used:
+        k = f"{base}_{i}"
+        i += 1
+    used.add(k)
+    return k
+
+
+def _pval(params, key, g, default=None):
+    v = params.get(key)
+    if v is None or v == "":
+        gv = g.get(key)
+        return gv if gv not in (None, "") else default
+    return v
+
+
+def _topo_order(nodes, edges):
+    ids = list(nodes.keys())
+    indeg = {i: 0 for i in ids}
+    adj = {i: [] for i in ids}
+    for e in edges:
+        s, t = e["source"], e["target"]
+        if s in nodes and t in nodes:
+            indeg[t] += 1
+            adj[s].append(t)
+    q = deque([i for i in ids if indeg[i] == 0])
+    order = []
+    while q:
+        u = q.popleft()
+        order.append(u)
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    for i in ids:
+        if i not in order:
+            order.append(i)
+    return order
+
+
+
+def _inner_key_variants(is_block, pname):
+    """兼容 Mixtral block_sparse_moe (w1/w2/w3) 与本项目的 mlp.gate_proj/up_proj/down_proj 命名。"""
+    out = [pname]
+    if not is_block:
+        return out
+    if pname == "mlp.gate.weight":
+        out.append("block_sparse_moe.gate.weight")
+    elif pname.startswith("mlp.experts.") and "." in pname[len("mlp.experts."):]:
+        rest = pname[len("mlp.experts."):]
+        idx, _, leaf = rest.partition(".")
+        mp = {"gate_proj.weight": "w1.weight", "up_proj.weight": "w3.weight", "down_proj.weight": "w2.weight"}
+        if leaf in mp and idx.isdigit():
+            out.append(f"block_sparse_moe.experts.{idx}.{mp[leaf]}")
+    return out
+
+class GraphModel(nn.Module):
+    """按 graph dict 动态构建并在拓扑序上执行节点。"""
+
+    def __init__(self, graph: dict):
+        super().__init__()
+        from graph_schema import analyze_graph, block_spec_params, default_globals, num  # 内部引用（导出时内嵌替换）
+        self.graph = copy.deepcopy(graph)
+        self.g = default_globals(graph.get("globals"))
+        self.nodes = {n["id"]: n for n in self.graph["nodes"]}
+        self.edges = list(self.graph.get("edges") or [])
+        analysis = analyze_graph(self.graph)
+        self.exec_order = list(analysis["order"])
+        self.in_edges = {nid: {} for nid in self.nodes}
+        for e in self.edges:
+            if e["target"] in self.nodes and e["source"] in self.nodes:
+                self.in_edges[e["target"]][e["targetPort"]] = (e["source"], e["sourcePort"])
+        self.topo_pos = {nid: i for i, nid in enumerate(self.exec_order)}
+
+        used = set()
+        self.id_to_key = {}
+        self.key_to_id = {}
+        mods = {}
+        for nid in self.exec_order:
+            n = self.nodes[nid]
+            t = n["type"]
+            p = n.get("params") or {}
+            key = _safe_key(nid, used)
+            self.id_to_key[nid] = key
+            self.key_to_id[key] = nid
+            mod = None
+            if t == "embed_tokens":
+                mod = nn.Embedding(num(_pval(p, "vocab_size", self.g, 64000)), num(_pval(p, "hidden_size", self.g, 1536)))
+            elif t == "transformer_block":
+                bp = block_spec_params(p, self.g)
+                m_ctx = self._input_meta(analysis, nid, "ctx")
+                eps = float(self.g.get("rms_norm_eps", 1e-6))
+                mod = TransformerBlock({
+                    "hidden_size": bp["d"], "ffn_type": bp["ffn_type"],
+                    "intermediate_size": bp["inter"], "num_experts": bp["e"],
+                    "num_experts_per_tok": bp["k"], "moe_intermediate_size": bp["mi"],
+                    "n_shared_experts": bp["ns"], "shared_expert_intermediate_size": bp["si"],
+                    "num_attention_heads": bp["h"], "num_key_value_heads": bp["kvh"], "head_dim": bp["hd"],
+                    "use_qk_norm": bp["use_qk_norm"], "rope_mode": p.get("rope_mode", "rope"),
+                    "swiglu_clamp": bool(p.get("swiglu_clamp") if p.get("swiglu_clamp") is not None else self.g.get("swiglu_clamp", True)),
+                    "rms_norm_eps": eps, "dropout": float(self.g.get("dropout", 0.0)),
+                    "ctx_dim": m_ctx["dim"] if m_ctx else None,
+                    "ctx_heads": num(p.get("ctx_heads"), 8),
+                    "ctx_gate_init": float(p.get("ctx_gate_init", 0.0) or 0.0),
+                    "exec_index": analysis["nodes"][nid]["exec_index"],
+                })
+            elif t == "linear_proj":
+                m_in = self._input_meta(analysis, nid, "in")
+                d_in = m_in["dim"] if m_in else num(p.get("out_dim"), 64)
+                mod = nn.Linear(d_in, num(p.get("out_dim"), 64), bias=bool(p.get("bias", False)))
+            elif t == "rms_norm":
+                m_in = self._input_meta(analysis, nid, "in")
+                d = num(p.get("dim"), 0) if p.get("dim") not in (None, "") else (m_in["dim"] if m_in else num(self.g.get("hidden_size"), 1536))
+                mod = RMSNorm(d, float(p.get("eps") if p.get("eps") not in (None, "") else self.g.get("rms_norm_eps", 1e-6)))
+            elif t == "cross_attn_adapter":
+                mh = self._input_meta(analysis, nid, "hidden")
+                mc = self._input_meta(analysis, nid, "context")
+                mod = CrossAttnAdapter(mh["dim"] if mh else 1, mc["dim"] if mc else 1,
+                                       max(1, num(p.get("num_heads"), 8)), float(p.get("gate_init", 0.0) or 0.0),
+                                       float(self.g.get("rms_norm_eps", 1e-6)))
+            elif t == "merge_add":
+                ma = self._input_meta(analysis, nid, "a")
+                mb = self._input_meta(analysis, nid, "b")
+                mod = AddMerge(ma["dim"] if ma else 1, mb["dim"] if mb else 1,
+                               float(p.get("scale_a", 1.0)), float(p.get("scale_b", 1.0)), bool(p.get("auto_project", True)))
+            elif t == "merge_concat":
+                mod = nn.Identity()
+            elif t == "token_concat_inject":
+                mm = self._input_meta(analysis, nid, "main")
+                mp = self._input_meta(analysis, nid, "prefix")
+                mod = TokenConcatInject(mm["dim"] if mm else 1, mp["dim"] if mp else 1,
+                                        p.get("position") or "prepend", bool(p.get("project_dim", True)))
+            elif t == "vision_encoder":
+                e = num(p.get("embed_dim"), 384)
+                out_dim = num(_pval(p, "projector_out", self.g, self.g["hidden_size"]))
+                proj_h = num(p.get("proj_hidden"), 2 * e) if p.get("proj_hidden") not in (None, "") else 2 * e
+                mod = VisionTower({
+                    "img_size": num(p.get("img_size"), 224), "patch_size": num(p.get("patch_size"), 16),
+                    "embed_dim": e, "depth": num(p.get("depth"), 6), "num_heads": num(p.get("num_heads"), 6),
+                    "include_cls": bool(p.get("include_cls", False)),
+                    "proj_hidden": proj_h, "projector_out": out_dim,
+                })
+                if bool(p.get("freeze_encoder", True)):
+                    for name, param in mod.named_parameters():
+                        if not name.startswith("projector."):
+                            param.requires_grad_(False)
+            elif t == "audio_encoder":
+                e = num(p.get("d_model"), 384)
+                out_dim = num(_pval(p, "projector_out", self.g, self.g["hidden_size"]))
+                proj_h = num(p.get("proj_hidden"), 2 * e) if p.get("proj_hidden") not in (None, "") else 2 * e
+                mod = AudioTower({
+                    "n_mels": num(p.get("n_mels"), 80), "downsample": num(p.get("downsample"), 4),
+                    "d_model": e, "depth": num(p.get("depth"), 4), "num_heads": num(p.get("num_heads"), 6),
+                    "proj_hidden": proj_h, "projector_out": out_dim,
+                })
+                if bool(p.get("freeze_encoder", False)):
+                    for name, param in mod.named_parameters():
+                        if not name.startswith("projector."):
+                            param.requires_grad_(False)
+            elif t == "lm_head":
+                mh = self._input_meta(analysis, nid, "hidden")
+                d = mh["dim"] if mh else num(self.g.get("hidden_size"), 1536)
+                v = num(_pval(p, "vocab_size", self.g, self.g["vocab_size"]))
+                mod = nn.Linear(d, v, bias=False)
+            elif t == "mtp_head":
+                mh = self._input_meta(analysis, nid, "hidden")
+                d = mh["dim"] if mh else num(self.g.get("hidden_size"), 1536)
+                mod = MTPModule(d, max(1, num(p.get("depth"), 1)), float(self.g.get("rms_norm_eps", 1e-6)))
+            elif t == "motion_bridge":
+                mh = self._input_meta(analysis, nid, "hidden")
+                d = mh["dim"] if mh else num(self.g.get("hidden_size"), 1536)
+                mod = MotionBridge(d, num(p.get("bridge_dim"), 64), num(p.get("num_motion_channels"), 9), num(p.get("num_emotions"), 16))
+            if mod is not None:
+                mods[key] = mod
+        self.mods = nn.ModuleDict(mods)
+        self.edges_by_id = {e["id"]: e for e in self.edges}
+        self.fusions = nn.ModuleDict()
+        self.fusion_by_node = {}
+        self.fusion_eids = {}
+        self.fusion_items_meta = {}
+        self.fusion_cmap = {}
+        for fnid, port_map in (analysis.get("fusions") or {}).items():
+            if fnid not in self.id_to_key:
+                continue
+            base_key = self.id_to_key[fnid]
+            self.fusion_by_node[fnid] = {}
+            for fport, plan in port_map.items():
+                fk = f"{base_key}__{fport}"
+                self.fusions[fk] = FusionModule(plan)
+                self.fusion_by_node[fnid][fport] = fk
+                self.fusion_eids[fk] = list(plan["eids"])
+                self.fusion_items_meta[fk] = list(plan["inputs"])
+                self.fusion_cmap[fk] = f"fusion_modules.{fnid}.{fport}"
+
+        # 最终 norm 与 tie 权重处理
+        self.final_norm_id = None
+        for nid in analysis["nodes"]:
+            if analysis["nodes"][nid].get("is_final_norm"):
+                self.final_norm_id = nid
+                break
+        self.tie_map = {}
+        for nid in self.exec_order:
+            if self.nodes[nid]["type"] == "lm_head" and (self.nodes[nid]["params"] or {}).get("tie_embeddings"):
+                for enid, emod in self._embed_modules():
+                    emb_w = emod.weight
+                    self.mods[self.id_to_key[nid]].weight = emb_w
+                    self.tie_map[nid] = enid
+                    break
+        self.canonical_map = self._build_canonical_map()
+        self._out_meta_map = {nid: analysis["nodes"][nid]["outputs"] for nid in self.exec_order}
+        self._rope_cache = {}
+
+    def _embed_modules(self):
+        out = []
+        for nid in self.exec_order:
+            if self.nodes[nid]["type"] == "embed_tokens":
+                out.append((nid, self.mods[self.id_to_key[nid]]))
+        return out
+
+    @staticmethod
+    def _input_meta(analysis, nid, port):
+        for eid, ed in analysis["edges"].items():
+            if ed["target"] == nid and ed["targetPort"] == port:
+                src, sp = ed["source"], ed["sourcePort"]
+                return analysis["nodes"][src]["outputs"].get(sp)
+        return None
+
+    def _build_canonical_map(self):
+        cmap = {}
+        for nid in self.exec_order:
+            t = self.nodes[nid]["type"]
+            if t == "embed_tokens":
+                cmap[nid] = "model.embed_tokens"
+            elif t == "transformer_block":
+                idx = self._exec_block_index(nid)
+                cmap[nid] = f"model.layers.{idx}"
+            elif t == "rms_norm":
+                cmap[nid] = "model.norm" if nid == self.final_norm_id else f"norm_extra.{nid}"
+            elif t == "lm_head":
+                cmap[nid] = "lm_head"
+            elif t == "mtp_head":
+                cmap[nid] = "mtp"
+            elif t == "vision_encoder":
+                cmap[nid] = f"vision_towers.{nid}"
+            elif t == "audio_encoder":
+                cmap[nid] = f"audio_towers.{nid}"
+            else:
+                cmap[nid] = f"aux_nodes.{nid}"
+        return cmap
+
+    def _exec_block_index(self, nid):
+        k = 0
+        for x in self.exec_order:
+            if self.nodes[x]["type"] == "transformer_block":
+                if x == nid:
+                    return k
+                k += 1
+        return k
+
+    def _get_rope(self, head_dim, start, end, device):
+        key = (head_dim, end, str(device))
+        if key not in self._rope_cache:
+            self._rope_cache[key] = precompute_freqs_cis(
+                head_dim, end=max(end, 1), rope_base=float(self.g.get("rope_theta", 1e6))
+            )
+        cos, sin = self._rope_cache[key]
+        return cos[start:end].to(device), sin[start:end].to(device)
+
+    def forward(self, input_ids=None, attention_mask=None, pixel_values=None, audio_mel=None, labels=None, **kwargs):
+        if input_ids is None:
+            bsz, seq_len = 1, int(self.g.get("seq_len", 64))
+            input_ids = torch.zeros((bsz, seq_len), dtype=torch.long, device=next(self.parameters()).device)
+        else:
+            seq_len = input_ids.shape[1]
+        values = {}
+        mlp_modules = []
+        lm_logits = None
+        ce_loss = None
+        mtp_losses = []
+        aux = {}
+
+        for nid in self.exec_order:
+            n = self.nodes[nid]
+            t = n["type"]
+            p = n.get("params") or {}
+            mod = self.mods[self.id_to_key[nid]]
+            in_v = {}
+            for port, (src, sp) in self.in_edges[nid].items():
+                in_v[port] = values.get((src, sp))
+            for fport, fk in self.fusion_by_node.get(nid, {}).items():
+                fmod = self.fusions[fk]
+                items = []
+                for idx_e, eid in enumerate(self.fusion_eids[fk]):
+                    e = self.edges_by_id[eid]
+                    val = values.get((e["source"], e["sourcePort"]))
+                    im = self.fusion_items_meta[fk][idx_e]
+                    items.append((val, im["plen"], im["slen"]))
+                in_v[fport] = fmod(items)
+
+            if t == "embed_tokens":
+                ids = in_v.get("ids", input_ids)
+                out = mod(ids)
+                values[(nid, "out")] = out
+            elif t == "transformer_block":
+                x = in_v.get("hidden")
+                if x is None:
+                    raise RuntimeError(f"节点 {nid} 缺少 hidden 输入（执行图未正确连通）")
+                L = x.shape[1]
+                rope_mode = p.get("rope_mode", "rope")
+                pos = None
+                if rope_mode != "nope":
+                    # 主序列起始位置对齐去掉前置注入 token 的偏移近似：直接使用 0..L 保持一致因果 RoPE
+                    pos = self._get_rope(self.g_head_dim(nid), 0, L, x.device)
+                ctx = in_v.get("ctx")
+                tok_ids = input_ids
+                if input_ids is not None and x.shape[1] != input_ids.shape[1]:
+                    plen, slen = self._in_prefix_suffix(nid, "hidden")
+                    bsz = x.shape[0]
+                    pre = torch.zeros((bsz, plen), dtype=input_ids.dtype, device=input_ids.device)
+                    post = torch.zeros((bsz, slen), dtype=input_ids.dtype, device=input_ids.device)
+                    cand = torch.cat([pre, input_ids, post], dim=1)
+                    tok_ids = cand if cand.shape[1] == x.shape[1] else None
+                out = mod(x, pos, attention_mask, tok_ids, ctx)
+                values[(nid, "out")] = out
+                mlp_modules.append(mod.mlp)
+            elif t == "linear_proj":
+                x = in_v.get("in")
+                out = mod(x)
+                act = p.get("activation") or "none"
+                if act == "silu":
+                    out = F.silu(out)
+                elif act == "gelu":
+                    out = F.gelu(out)
+                values[(nid, "out")] = out
+            elif t == "rms_norm":
+                out = mod(in_v.get("in"))
+                values[(nid, "out")] = out
+            elif t == "cross_attn_adapter":
+                values[(nid, "out")] = mod(in_v.get("hidden"), in_v.get("context"))
+            elif t == "merge_add":
+                values[(nid, "out")] = mod(in_v.get("a"), in_v.get("b"))
+            elif t == "merge_concat":
+                a, b = in_v.get("a"), in_v.get("b")
+                if a is None:
+                    out = b
+                elif b is None:
+                    out = a
+                else:
+                    out = torch.cat([a, b], dim=-1)
+                values[(nid, "out")] = out
+            elif t == "token_concat_inject":
+                values[(nid, "out")] = mod(in_v.get("main"), in_v.get("prefix"))
+            elif t == "vision_encoder":
+                px = in_v.get("pixels", pixel_values)
+                values[(nid, "out")] = mod(px) if px is not None else None
+            elif t == "audio_encoder":
+                mel = in_v.get("mel", audio_mel)
+                values[(nid, "out")] = mod(mel) if mel is not None else None
+            elif t == "lm_head":
+                x = in_v.get("hidden")
+                strip = bool(p.get("strip_injected", True))
+                plen, slen = self._in_prefix_suffix(nid, "hidden")
+                s = x.shape[1]
+                if strip and (plen > 0 or slen > 0):
+                    end_idx = s - slen if slen > 0 else s
+                    x = x[:, plen:end_idx, :]
+                logits = mod(x)
+                values[(nid, "logits")] = logits
+                if lm_logits is None or self.topo_pos[nid] > self.topo_pos.get(self._last_lm_node, -1):
+                    lm_logits = logits
+                    self._last_lm_node = nid
+            elif t == "mtp_head":
+                h = in_v.get("hidden")
+                plen, slen = self._in_prefix_suffix(nid, "hidden")
+                emb_w = None
+                if p.get("use_embed_weight", True):
+                    for _, emod in self._embed_modules():
+                        emb_w = emod.weight
+                        break
+                if emb_w is not None:
+                    mtp_logits = mod(h, emb_w)
+                    aux.setdefault("mtp_logits", []).append(mtp_logits)
+                    if labels is not None:
+                        bsz = h.shape[0]
+                        depth = mod.depth
+                        ml = mtp_logits.view(depth, bsz, h.shape[1], mtp_logits.shape[-1])
+                        s_total = ml.shape[2]
+                        end_idx = s_total - slen if slen > 0 else s_total
+                        ml = ml[:, :, plen:end_idx, :]
+                        tgt = labels[:, 1:].contiguous()
+                        for di in range(depth):
+                            pred = ml[di, :, :-1, :].contiguous()
+                            L = min(pred.shape[1], tgt.shape[1])
+                            if L > 0:
+                                mtp_losses.append(F.cross_entropy(pred[:, :L].reshape(-1, pred.shape[-1]).float(), tgt[:, :L].reshape(-1), ignore_index=-100) * float(p.get("loss_weight", 0.3)))
+            elif t == "motion_bridge":
+                mout = mod(in_v.get("hidden"))
+                aux.setdefault("motion", []).append(mout)
+                aux["motion_latest"] = mout
+
+        # 汇总 MoE 损失
+        dev = lm_logits.device if lm_logits is not None else next(self.parameters()).device
+        aux_loss = torch.zeros((), device=dev)
+        seq_loss = torch.zeros((), device=dev)
+        for mlp in mlp_modules:
+            if getattr(mlp, "aux_loss", None) is not None:
+                aux_loss = aux_loss + mlp.aux_loss.to(dev)
+            if getattr(mlp, "seq_balance_loss", None) is not None:
+                seq_loss = seq_loss + mlp.seq_balance_loss.to(dev)
+
+        if lm_logits is not None and labels is not None:
+            shift_logits = lm_logits[:, :-1, :].contiguous()
+            shift_labels = labels[:, 1:].contiguous()
+            L = min(shift_logits.shape[1], shift_labels.shape[1])
+            ce_loss = F.cross_entropy(shift_logits[:, :L].reshape(-1, shift_logits.shape[-1]).float(), shift_labels[:, :L].reshape(-1), ignore_index=-100)
+        total_loss = None
+        if ce_loss is not None:
+            total_loss = ce_loss + aux_loss + seq_loss + (sum(mtp_losses) if mtp_losses else torch.zeros((), device=dev))
+
+        # 避免跨 forward 状态泄漏
+        self._last_lm_node = None
+        return {
+            "logits": lm_logits,
+            "loss": total_loss,
+            "ce_loss": ce_loss,
+            "aux_loss": aux_loss,
+            "mtp_loss": sum(mtp_losses) if mtp_losses else None,
+            "aux": aux,
+        }
+
+    def g_head_dim(self, nid):
+        from graph_schema import block_spec_params
+        return block_spec_params(self.nodes[nid].get("params") or {}, self.g)["hd"]
+
+    def _in_prefix_suffix(self, nid, port):
+        for e in self.edges:
+            if e["target"] == nid and e["targetPort"] == port:
+                m = self._out_meta_map.get(e["source"], {}).get(e.get("sourcePort", "out"))
+                if m:
+                    return m.get("prefix_len", 0), m.get("suffix_len", 0)
+        return 0, 0
+
+    def canonical_state_dict(self):
+        """导出与 MiniMind V4/V5 对齐的 state_dict 键名。"""
+        out = {}
+        for key, mod in self.mods.items():
+            nid = self.key_to_id[key]
+            cprefix = self.canonical_map[nid]
+            if (self.nodes[nid]["params"] or {}).get("tie_embeddings") and nid in self.tie_map:
+                # tie 时仍保存一份指向同一权重的 lm_head.weight（与 V5 ckpt 行为一致）
+                pass
+            for pname, param in mod.named_parameters(recurse=True):
+                out[f"{cprefix}.{pname}"] = param
+        for fk, fmod in self.fusions.items():
+            cprefix = self.fusion_cmap[fk]
+            for pname, param in fmod.named_parameters(recurse=True):
+                out[f"{cprefix}.{pname}"] = param
+        return out
+
+    def load_minimind_state_dict(self, state_dict, strict=False):
+        """把 V4/V5 或 canonical_state_dict() 保存的权重加载进模型。"""
+        native_sd = {}
+        for key, mod in self.mods.items():
+            nid = self.key_to_id[key]
+            cprefix = self.canonical_map[nid]
+            p = self.nodes[nid].get("params") or {}
+            is_blk = self.nodes[nid]["type"] == "transformer_block"
+            for pname, param in mod.named_parameters(recurse=True):
+                for cand_p in _inner_key_variants(is_blk, pname):
+                    ck = f"{cprefix}.{cand_p}" if cand_p == pname else (
+                        f"model.layers.{p.get('origin_layer_id') if p.get('origin_layer_id') not in (None, '') else self._exec_block_index(nid)}.{cand_p}"
+                        if cand_p.startswith("block_sparse_moe") else f"{cprefix}.{cand_p}"
+                    )
+                    if ck in state_dict:
+                        native_sd[f"mods.{key}.{pname}"] = state_dict[ck]
+                        break
+        for fk, fmod in self.fusions.items():
+            cprefix = self.fusion_cmap[fk]
+            for pname, param in fmod.named_parameters(recurse=True):
+                ck = f"{cprefix}.{pname}"
+                if ck in state_dict:
+                    native_sd[f"fusions.{fk}.{pname}"] = state_dict[ck]
+        # 先加载非共享副本，再让 embedding 权重覆盖（tie 时保证与 embed 一致）
+        if self.tie_map:
+            for lnid, enid in self.tie_map.items():
+                ekey = f"{self.canonical_map[enid]}.weight"
+                lkey = f"lm_head.weight"
+                if ekey in native_sd and lkey in state_dict:
+                    native_sd[f"mods.{self.id_to_key[lnid]}.weight"] = state_dict[ekey]
+        missing, unexpected = self.load_state_dict(native_sd, strict=False)
+        if strict and (missing or unexpected):
+            raise RuntimeError(f"strict load failed: missing={len(missing)} unexpected={len(unexpected)}")
+        return missing, unexpected
+
+
+class WeightsReader:
+    """统一惰性权重读取器：支持 .pth/.bin (mmap)、单个 .safetensors、含 .safetensors 或 .bin 的模型目录。
+    形状查询不读取张量数据；get_rows 只读取指定行。"""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self._torch_map = None
+        self._st_handles = []
+        self._st_keys = set()
+        self._key_map = {}
+        p = Path(self.path)
+        if p.is_dir():
+            st_files = sorted(p.glob('*.safetensors'))
+            if st_files:
+                from safetensors import safe_open
+                for fp in st_files:
+                    h = safe_open(str(fp), framework='pt', device='cpu')
+                    self._st_handles.append(h)
+                    for k in h.keys():
+                        self._st_keys.add(k)
+                        self._key_map[k] = h
+            else:
+                # 查找目录下模型权重 .bin 文件
+                bins = sorted(p.glob('*.bin'))
+                model_bins = [b for b in bins if 'optimizer' not in b.name and 'training_args' not in b.name]
+                if not model_bins:
+                    raise ValueError(f'目录中未找到 .safetensors 或权重 .bin 文件: {self.path}')
+                maps = [torch.load(str(b), map_location='cpu', mmap=True, weights_only=True) for b in model_bins]
+                merged = {}
+                for m in maps:
+                    merged.update(m)
+                self._torch_map = merged
+        elif p.suffix == '.safetensors':
+            from safetensors import safe_open
+            h = safe_open(str(p), framework='pt', device='cpu')
+            self._st_handles.append(h)
+            for k in h.keys():
+                self._st_keys.add(k)
+                self._key_map[k] = h
+        else:
+            self._torch_map = torch.load(str(p), map_location='cpu', mmap=True, weights_only=True)
+            if isinstance(self._torch_map, dict) and 'state_dict' in self._torch_map and isinstance(self._torch_map['state_dict'], dict):
+                self._torch_map = self._torch_map['state_dict']
+
+    def keys(self):
+        if self._torch_map is not None:
+            return list(self._torch_map.keys())
+        return list(self._st_keys)
+
+    def __len__(self):
+        return len(self.keys())
+
+    def __contains__(self, key):
+        if self._torch_map is not None:
+            return key in self._torch_map
+        return key in self._st_keys
+
+    def __getitem__(self, key):
+        if self._torch_map is not None:
+            return self._torch_map[key]
+        h = self._key_map.get(key)
+        if h is None:
+            raise KeyError(key)
+        return h.get_tensor(key)
+
+    def shape_of(self, key):
+        if self._torch_map is not None:
+            return tuple(self._torch_map[key].shape)
+        return tuple(self._key_map[key].get_slice(key).get_shape())
+
+    def dtype_name_of(self, key):
+        if self._torch_map is not None:
+            return str(self._torch_map[key].dtype).replace('torch.', '')
+        return str(self._key_map[key].get_slice(key).get_dtype()).lower()
+
+    def numel_of(self, key):
+        return int(math.prod(self.shape_of(key)))
+
+    def get_rows(self, key, idx_tensor):
+        idx_list = [int(x) for x in idx_tensor.view(-1).tolist()]
+        if self._torch_map is not None:
+            t = self._torch_map[key]
+            return t.index_select(0, idx_tensor.to(dtype=torch.long)).clone()
+        sl = self._key_map[key].get_slice(key)
+        if not idx_list:
+            return torch.zeros((0, *self.shape_of(key)[1:]), dtype=torch.float32)
+        lo, hi = min(idx_list), max(idx_list)
+        span = sl[lo:hi + 1]
+        offsets = torch.tensor([i - lo for i in idx_list], dtype=torch.long)
+        return span.index_select(0, offsets)
+
+
+def load_checkpoint_mmap(path):
+    return WeightsReader(path)
+
+
+def save_model_weights(model, out_path, fmt=None):
+    """把模型 canonical 权重原子写入 .pth 或 .safetensors。"""
+    out_path = str(out_path)
+    if fmt is None:
+        fmt = 'safetensors' if out_path.lower().endswith('.safetensors') else 'pth'
+    state = {k: v.detach().cpu() for k, v in model.canonical_state_dict().items()}
+    if fmt == 'safetensors':
+        from safetensors.torch import save_file
+        # safetensors 不支持共享存储张量与非连续视图，clone + contiguous 处理 tie 权重
+        state_clean = {k: v.contiguous().clone() for k, v in state.items()}
+        tmp = out_path + '.part.safetensors'
+        save_file(state_clean, tmp)
+        import os as _os
+        _os.replace(tmp, out_path)
+    else:
+        import os as _os
+        tmp = out_path + '.tmp'
+        torch.save(state, tmp)
+        _os.replace(tmp, out_path)
+
+
+def inherit_weights(model: GraphModel, source, mode="origin", dtype=torch.float16):
+    """
+    把 source (.pth 路径或 state_dict) 的权重按键名/形状继承到 model。
+    mode='origin': transformer_block 按 origin_layer_id（缺省回退执行位置）映射源层；
+    mode='position': 按新模型执行位置 model.layers.{exec_index} 映射源层。
+    """
+    if source is None:
+        src = {}
+    elif isinstance(source, (str, bytes)):
+        src = load_checkpoint_mmap(source)
+    else:
+        src = source
+    src_keys = set(src.keys())
+    model_sd = model.state_dict()
+    used_src = set()
+    seen_ptr = set()
+    matched_tensors = []
+    new_tensors = []
+
+    with torch.no_grad():
+        for nid in model.exec_order:
+            n = model.nodes[nid]
+            t = n["type"]
+            p = n.get("params") or {}
+            key = model.id_to_key[nid]
+            cprefix = model.canonical_map[nid]
+            mod = model.mods[key]
+            src_prefix = cprefix
+            if t == "transformer_block":
+                if mode == "origin" and p.get("origin_layer_id") not in (None, ""):
+                    src_prefix = f"model.layers.{int(p['origin_layer_id'])}"
+                else:
+                    src_prefix = f"model.layers.{model._exec_block_index(nid)}"
+            for pname, param in mod.named_parameters(recurse=True):
+                ptr = param.data_ptr()
+                ck = f"{cprefix}.{pname}"
+                sk = f"{src_prefix}.{pname}"
+                native_name = f"mods.{key}.{pname}"
+                variants = _inner_key_variants(t == "transformer_block", pname)
+                candidates = [f"{src_prefix}.{vp}" for vp in variants] + [ck, native_name]
+                found_key = None
+                for cand in candidates:
+                    if cand in src_keys and tuple(src[cand].shape) == tuple(param.shape):
+                        found_key = cand
+                        break
+                if ptr in seen_ptr:
+                    used_src.add(found_key) if found_key else None
+                    continue
+                seen_ptr.add(ptr)
+                if found_key is not None:
+                    param.data.copy_(src[found_key].to(dtype=param.dtype, device=param.device))
+                    used_src.add(found_key)
+                    matched_tensors.append({"key": sk, "target": ck, "shape": list(param.shape), "numel": param.numel()})
+                else:
+                    new_tensors.append({"key": ck, "shape": list(param.shape), "numel": param.numel()})
+
+        for fk, fmod in model.fusions.items():
+            cprefix = model.fusion_cmap[fk]
+            for pname, param in fmod.named_parameters(recurse=True):
+                ptr = param.data_ptr()
+                ck = f"{cprefix}.{pname}"
+                candidates = [ck, f"fusions.{fk}.{pname}"]
+                found_key = None
+                for cand in candidates:
+                    if cand in src_keys and tuple(src[cand].shape) == tuple(param.shape):
+                        found_key = cand
+                        break
+                if ptr in seen_ptr:
+                    if found_key:
+                        used_src.add(found_key)
+                    continue
+                seen_ptr.add(ptr)
+                if found_key is not None:
+                    param.data.copy_(src[found_key].to(dtype=param.dtype, device=param.device))
+                    used_src.add(found_key)
+                    matched_tensors.append({"key": found_key, "target": ck, "shape": list(param.shape), "numel": param.numel()})
+                else:
+                    new_tensors.append({"key": ck, "shape": list(param.shape), "numel": param.numel()})
+    matched_numel = sum(x["numel"] for x in matched_tensors)
+    total_numel = sum(p.numel() for p in model.parameters())
+    if isinstance(src, WeightsReader):
+        total_src_numel = sum(src.numel_of(k) for k in src_keys)
+    else:
+        total_src_numel = sum(src[k].numel() for k in src_keys)
+    skipped_src = [k for k in sorted(src_keys) if k not in used_src]
+    return {
+        "mode": mode,
+        "matched_tensors": len(matched_tensors),
+        "new_tensors": len(new_tensors),
+        "skipped_source_tensors": len(skipped_src),
+        "matched_param_ratio": round(matched_numel / total_numel, 6) if total_numel else 0.0,
+        "matched_params": matched_numel,
+        "total_model_params": total_numel,
+        "matched_params_in_source_ratio": round(sum(x["numel"] for x in matched_tensors) / total_src_numel, 6) if total_src_numel else 0.0,
+        "new_list": new_tensors[:80],
+        "new_list_total": len(new_tensors),
+        "skipped_source_sample": skipped_src[:40],
+    }

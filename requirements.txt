@@ -1,0 +1,8 @@
+torch>=2.2
+flask>=3.0
+safetensors>=0.4
+
+# 可选：train_custom.py 的 SFT 数据与分词（若缺失会回退到 tokenizers 库）
+numpy>=1.26
+pillow>=10.0
+tokenizers>=0.15

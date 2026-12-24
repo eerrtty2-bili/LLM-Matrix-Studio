@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Matrix Studio · 大模型矩阵可视化工坊</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <button id="btn-toggle-left" class="btn icon-only" title="展开/收起左侧 组件库与全局参数 面板">☰</button>
+    <div class="brand">
+      <div class="brand-logo">M</div>
+      <div>
+        <div class="brand-title">Matrix Studio <span>矩阵工坊</span></div>
+        <div class="brand-sub">MiniMind / Nightmare 可视化架构设计器</div>
+      </div>
+    </div>
+    <div class="top-group preset-group">
+      <select id="preset-select" title="选择预设架构"></select>
+      <button id="btn-load-preset" class="btn">载入预设</button>
+    </div>
+    <div class="top-group">
+      <button id="btn-import-pth" class="btn" title="读取本地 .pth 权重并反向生成可视化结构，或作为继承源">从权重导入</button>
+      <button id="btn-toggle-stack" class="btn" title="显示/隐藏主干层排序面板">层栈排序</button>
+      <button id="btn-auto-layout" class="btn" title="把主干层按单列整齐排布">整理布局</button>
+      <button id="btn-undo" class="btn icon-only" title="撤销 (Ctrl+Z)">↶</button>
+      <button id="btn-help" class="btn icon-only" title="使用指南与原理说明">?</button>
+    </div>
+    <div class="top-spacer"></div>
+    <div class="top-group right-actions">
+      <div id="vram-pill" class="vram-pill" title="点击查看显存估算明细">估算显存 -- GB</div>
+      <button id="btn-verify-top" class="btn btn-accent">PyTorch 验证</button>
+      <button id="btn-ckpt-top" class="btn btn-gold" title="把当前页面设计的模型直接生成权重 .pth Checkpoint（可继承 V5 或随机初始化）">导出权重 .pth</button>
+      <button id="btn-export-top" class="btn btn-green" title="导出模型 Python 定义与训练脚本工程">导出代码工程</button>
+      <button id="btn-toggle-right" class="btn icon-only" title="展开/收起右侧 属性与验证 面板">▤</button>
+    </div>
+  </header>
+
+  <div id="main-layout" class="main-layout">
+    <!-- 左侧栏 -->
+    <aside class="left-panel">
+      <section class="panel-section">
+        <div class="section-head">
+          <span>全局主干超参数</span>
+          <button id="btn-sync-globals" class="link-btn" title="把全局维度/专家参数强制写入所有 Transformer 层（清除留空跟随）">同步到各层</button>
+        </div>
+        <div id="global-form" class="global-form"></div>
+        <div class="hint-text">层参数留空时自动跟随全局值。改维度后连线宽度、参数量与显存估算实时更新。</div>
+      </section>
+      <section class="panel-section palette-section">
+        <div class="section-head"><span>组件与外挂库</span><span class="muted-small">点击或拖入画布</span></div>
+        <div id="palette" class="palette"></div>
+      </section>
+    </aside>
+
+    <!-- 中央画布 -->
+    <div id="canvas-viewport" class="canvas-viewport">
+      <div class="canvas-toolbar">
+        <div class="legend-row">
+          <span class="legend-item"><i style="background:#38bdf8"></i>文本流</span>
+          <span class="legend-item"><i style="background:#a78bfa"></i>视觉特征</span>
+          <span class="legend-item"><i style="background:#fbbf24"></i>音频特征</span>
+          <span class="legend-item"><i style="background:#4ade80"></i>动作/控制</span>
+          <span class="legend-item"><i style="background:#f87171"></i>维度异常</span>
+        </div>
+        <div class="legend-sub">连线粗细 ∝ √维度 · 虚线 = 跨层跳连 · hidden/ctx 端口支持多线并联 · <button id="btn-toggle-all-moe" class="link-btn" style="font-size:10px">展开全部 MoE 专家</button></div>
+      </div>
+      <div class="zoom-bar">
+        <button id="btn-zoom-out" class="zoom-btn" title="缩小">−</button>
+        <button id="btn-zoom-reset" class="zoom-val" title="重置为100%">100%</button>
+        <button id="btn-zoom-in" class="zoom-btn" title="放大">+</button>
+        <button id="btn-fit" class="zoom-fit" title="缩放平移以显示所有节点">适应</button>
+        <label class="toggle-label" title="显示/隐藏连线维度数字标签"><input type="checkbox" id="chk-edge-labels" checked /> 维度标签</label>
+      </div>
+
+      <div id="world" class="world">
+        <svg id="edges-svg" class="edges-svg" width="10" height="10">
+          <defs>
+            <pattern id="none" width="1" height="1"></pattern>
+          </defs>
+          <g id="edges-group"></g>
+          <path id="temp-wire" class="temp-wire" d="" style="display:none"></path>
+        </svg>
+        <div id="edge-labels-layer" class="edge-labels-layer"></div>
+        <div id="nodes-layer" class="nodes-layer"></div>
+      </div>
+
+      <!-- 层栈排序浮动面板 -->
+      <div id="stack-panel" class="stack-panel hidden">
+        <div class="stack-head">
+          <div>
+            <div class="stack-title">主干层执行顺序（上下拖动重排）</div>
+            <div class="stack-sub">重排只改变主干执行链；origin_layer_id 不变，权重继承仍各归各层</div>
+          </div>
+          <button id="btn-close-stack" class="icon-btn">×</button>
+        </div>
+        <div class="stack-actions">
+          <button id="btn-wire-chain" class="mini-btn" title="按当前列表顺序重新连接 嵌入→各层→最终Norm→LM头 的主干链">按顺序串联主干</button>
+          <button id="btn-relayout-stack" class="mini-btn" title="按列表顺序把主干层整齐排在竖列上">对齐竖列位置</button>
+        </div>
+        <div id="stack-list" class="stack-list"></div>
+      </div>
+    </div>
+
+    <!-- 右侧栏 -->
+    <aside class="right-panel">
+      <div class="rtabs">
+        <button class="rtab active" data-rtab="props">属性·矩阵</button>
+        <button class="rtab" data-rtab="check">检查·显存</button>
+        <button class="rtab" data-rtab="verify">PyTorch验证</button>
+        <button class="rtab" data-rtab="export">权重·导出</button>
+      </div>
+      <div id="rtab-props" class="rtab-body active"></div>
+      <div id="rtab-check" class="rtab-body"></div>
+      <div id="rtab-verify" class="rtab-body"></div>
+      <div id="rtab-export" class="rtab-body"></div>
+    </aside>
+  </div>
+
+  <!-- 权重 Checkpoint 导出模态框 -->
+  <div id="modal-ckpt" class="modal-mask hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>导出当前设计的权重 Checkpoint (.pth / .safetensors)</span>
+        <button class="icon-btn" data-close-modal="modal-ckpt">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="radio-row">
+          <label><input type="radio" name="ckpt-srcmode" value="inherit" checked /><span><b>继承预训练权重（推荐）</b>：把现有 V4/V5/MiniMind 权重复制进匹配层，新增外挂层自动初始化</span></label>
+          <label><input type="radio" name="ckpt-srcmode" value="fresh" /><span><b>纯新初始化导出</b>：不读源权重，按你设计的结构生成全新的初始权重 checkpoint</span></label>
+        </div>
+        <div id="ckpt-inherit-fields">
+          <label class="field-label">源权重 .pth（mmap 只读，绝不修改或覆盖）</label>
+          <input id="ckpt-source" class="text-input mono" type="text" style="width:100%;font-size:11.5px" />
+          <div class="chip-row">
+            <button class="chip-btn" id="ckpt-quick-sft">V5 SFT 权重</button>
+            <button class="chip-btn" id="ckpt-quick-pre">V5 预训练权重</button>
+          </div>
+          <label class="field-label">层对应规则</label>
+          <select id="ckpt-mode" class="text-input" style="width:100%">
+            <option value="origin">按层身份 origin_layer_id（推荐：上下拖动重排层序后，每层仍继承自己原来的权重）</option>
+            <option value="position">按执行位置 position（新第 i 层依次取源第 i 层权重）</option>
+          </select>
+        </div>
+        <div style="height:8px"></div>
+        <label class="field-label">输出权重保存路径（以 .pth 或 .safetensors 结尾）</label>
+        <input id="ckpt-out" class="text-input mono" type="text" style="width:100%;font-size:11.5px" />
+        <div class="chip-row">
+          <button class="chip-btn" id="btn-ckpt-rename">自动换一个新文件名</button>
+          <button class="chip-btn" id="btn-ckpt-toggle-fmt" title="切换 .pth 与 .safetensors 输出格式">切换格式 (.pth / safetensors)</button>
+          <label style="font-size:11px;color:#cbd5e1;display:flex;align-items:center;gap:4px">精度
+            <select id="ckpt-dtype"><option value="fp16">fp16 (与 V5 一致)</option><option value="bf16">bf16</option></select>
+          </label>
+        </div>
+        <label style="font-size:11px;color:#cbd5e1;display:flex;align-items:center;gap:6px;margin-top:4px">
+          <input type="checkbox" id="ckpt-overwrite" /> 允许覆盖同名输出文件（源权重仍绝不覆盖）
+        </label>
+        <div class="hint-text">保存时会同时生成同名 <code>.graph.json</code> 拓扑文件：记录你自定义的跨层跳连、并联融合与外挂结构。下次在「从权重导入」里选择该 .pth，即可 100% 还原整张图。</div>
+        <button id="btn-ckpt-run" class="btn btn-gold full-width">生成并写出权重 Checkpoint</button>
+        <div id="ckpt-result"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 权重导入模态框 -->
+  <div id="modal-import" class="modal-mask hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>导入权重文件 (.pth / .safetensors / 模型目录) 或 config.json</span>
+        <button class="icon-btn" data-close-modal="modal-import">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">权重文件 / 模型目录路径</label>
+        <input id="import-path" class="text-input mono" type="text" placeholder="例如 I:\Nightmare\sft_v5\weights\sft_v2_1536_moe.pth" />
+        <div class="chip-row">
+          <button id="import-quick-sft" class="chip-btn">V5 SFT 最终权重</button>
+          <button id="import-quick-pre" class="chip-btn">V5 预训练权重</button>
+          <button id="import-quick-out" class="chip-btn">本工坊导出目录</button>
+        </div>
+        <div class="hint-text">只读 mmap 方式读取张量形状与键名，不会把 3GB 权重全载入内存，也不会修改原文件。</div>
+        <button id="import-run" class="btn btn-accent full-width">读取并解析权重</button>
+        <div id="import-result" class="import-result"></div>
+        <div style="border-top:1px solid rgba(148,163,184,.16);margin:14px 0 12px;padding-top:12px">
+          <div class="field-label" style="font-weight:700;color:#e2e8f0">或粘贴 HuggingFace <code>config.json</code> 直接生成结构</div>
+          <textarea id="cfg-json-input" class="mono-box" rows="5" style="width:100%;resize:vertical" placeholder='{"model_type":"llama","hidden_size":2048,"num_hidden_layers":24,"num_attention_heads":16,"num_key_value_heads":4,"vocab_size":32000,"intermediate_size":5632,"rope_theta":10000}'></textarea>
+          <button id="btn-parse-cfg" class="btn btn-accent full-width">解析 config.json 并生成图结构</button>
+          <div class="hint-text">支持 LLaMA / Qwen2 / Qwen3 / Mixtral / MiniMind / Gemma 等常见 GQA + SwiGLU（含 MoE）字段，支持 text_config 嵌套。应用后可用 Ctrl+Z 撤销。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 帮助模态框 -->
+  <div id="modal-help" class="modal-mask hidden">
+    <div class="modal-card help-card">
+      <div class="modal-head">
+        <span>Matrix Studio 使用指南与架构说明</span>
+        <button class="icon-btn" data-close-modal="modal-help">×</button>
+      </div>
+      <div class="modal-body help-content">
+        <h4>1. 核心概念：维度 → 连线宽度与矩阵图</h4>
+        <p>每条连线代表一个张量流，<b>线的粗细随最后一维特征维度 D 增长（按 √D 缩放）</b>，连线上的数字标签直接标出 D。选中一个 <code>Transformer 主干层</code>，右侧面板会展开它内部的 <b>Q/K/V/O 投影矩阵尺寸、MoE 专家矩阵阵列（top-k 高亮 + 共享专家）、路由门控</b> 图。</p>
+        <h4>2. 三种调整层顺序的方式</h4>
+        <ul>
+          <li>点击顶部 <b>层栈排序</b>，在左下面板中直接拖动列表行、或点 ↑↓ 箭头。</li>
+          <li>在画布节点标题栏右侧直接点 <b>↑ / ↓</b> 把该层上移/下移一层。</li>
+          <li>自由拖动节点标题栏只改变视觉摆放位置；想让执行顺序跟着画布位置走，可点 <b>按顺序串联主干</b> 或 <b>对齐竖列位置</b>。</li>
+        </ul>
+        <p>每个层都带有 <code>origin_layer_id</code>（原权重中的层号）。重排执行顺序时它<b>不会变</b>，所以继承 V5 权重时该层会带走它自己原本训练好的参数。</p>
+        <h4>3. 接入图像 / 音频外挂的两种方法</h4>
+        <ul>
+          <li><b>方法一（最省事）：直接拖线到主干层的左侧 ctx 端口。</b>例如把 ViT 视觉编码器的 <code>img_tokens</code> 连到第 4 层的 <code>ctx</code>。该层会自动多出交叉注意力子层，默认门控 <code>tanh(0)=0</code>，刚接上时完全不扰动预训练文本输出。</li>
+          <li><b>方法二（自定义位置）：使用独立适配器节点或 Token 拼接注入。</b>「交叉注意力适配器」可像一层一样串进主干；「Token 序列拼接注入」把视觉 token 拼在文本前（LLaVA 方式），LM Head 会自动把非文本位置裁掉再算 loss。建议放在前 3 层哈希路由之后。</li>
+          <li><b>视觉/音频输入来源</b>：编码器的 pixels/mel 端口留空时，自动读取模型 <code>forward(pixel_values=..., audio_mel=...)</code>。不传图像/音频时，编码器输出为空，模型自动退回纯文本推理。</li>
+        </ul>
+        <h4>4. 自定义维度、跨层跳连与多路并联</h4>
+        <p>在节点属性里修改隐藏维度或投影 <code>out_dim</code>，连线粗细立即变化。主干层的 <code>hidden</code>、<code>ctx</code> 以及线性投影、交叉注意力适配器的输入端口都支持<b>直接接多根线</b>：跨层跳连线会画成虚线，多路 hidden 在层属性「多路输入融合方式」里选残差求和 / 可学习权重加权 / 平均 / 拼接投影；维度不同自动线性投影，序列长度不同按文本位置自动对齐。多个编码器也可同时接入同一个 <code>ctx</code>。</p>
+        <h4>4.5 MoE 专家展开与 Checkpoint 导出</h4>
+        <p>每个 MoE / Hash-MoE 卡片下方可<b>展开专家矩阵</b>，点「真实 V5 路由实测」会 mmap 读取真实 Router 与词嵌入行显示各专家命中 token 分布。顶栏金色按钮「导出权重」可直接把你设计的模型写成 <code>.pth</code> 或 <code>.safetensors</code>（支持继承或纯新初始化），并自动生成同名 <code>.graph.json</code> 供完整还原拓扑。也支持粘贴 HuggingFace <code>config.json</code> 导入。</p>
+        <h4>5. 推荐工作流（不破坏预训练成果）</h4>
+        <ol>
+          <li>选预设 <code>V5 + 视觉识别外挂</code> 或从自己的 <code>.pth</code> 导入结构。</li>
+          <li>在 <b>检查·显存</b> 查看 RTX 5080 16GB 预算估算（Muon 动量放 CPU 的设置已按项目习惯默认开启）。</li>
+          <li>点顶部 <b>PyTorch 验证</b>：在 CPU 上跑等拓扑缩尺的前向+反向，并用 meta 设备核对全尺寸参数量。</li>
+          <li>在 <b>权重·导出</b> 用源 <code>.pth</code> 继承生成新初始权重（绝不覆盖源文件），再导出 <code>model_custom.py</code> + <code>migrate_weights.py</code> + <code>train_custom.py</code> 到文件夹。</li>
+        </ol>
+        <p class="muted-small">快捷键：Delete 删除选中节点/连线 · Ctrl+D 克隆选中节点 · Ctrl+Z 撤销 · Esc 取消连线/取消选中</p>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

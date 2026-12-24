@@ -1,0 +1,172 @@
+# Matrix Studio — 可视化大模型架构与权重组装工坊
+
+> 拖一拖、改一改，把你自己设计的大模型直接变成可加载、可继承预训练参数的权重 Checkpoint。
+> 纯 Python + 原生 Web 实现，模型运行时**只依赖 PyTorch**，前端**零 npm / 零打包步骤**。
+
+![Matrix Studio 主视觉](docs/images/poster_1_hero.png)
+
+Matrix Studio 是一个面向个人开发者、研究者与模型爱好者的**可视化 LLM / MoE 架构设计与权重组装工作台（Visual LLM Architecture & Weight-Assembly Studio）**。它最初诞生于 [Nightmare](https://github.com/eerrtty2-bili/NightmareV5) / [MiniMind](https://github.com/jingyaogong/minimind) 生态的自定义实验需求：想在已有预训练权重的基础上调整层顺序、修改 FFN / 专家结构、接入视觉或音频外挂，又不想手写一堆 `nn.Module` 胶水代码和担心覆盖原权重。
+
+---
+
+## 它和已有工具的区别（调研于 2026-12）
+
+GitHub 上已有几类优秀的可视化工具，但以下组合功能目前较少见：
+
+| 工具 | 定位 | 与 Matrix Studio 的区别 |
+|---|---|---|
+| [Netron](https://github.com/lutzroeder/netron)（⭐33.8k） | 只读模型结构查看器 | Netron 用来看已保存权重/ONNX 图；Matrix Studio 用来**设计新拓扑**、重排层、改维度、加外挂并**生成新权重** |
+| [onnx-modifier](https://github.com/ZhangGe6/onnx-modifier)（⭐1.6k） | ONNX 计算图可视化修改 | 面向 ONNX 算子级部署图；Matrix Studio 面向 **Transformer / MoE 语义层**、MoE 内部专家结构、预训练 `.pth`/`.safetensors` 按层继承 |
+| [NetBuilder](https://github.com/ashah1002/NetBuilder) / [VisionForge](https://github.com/ForgeOpus/visionforge) | 通用 CNN / MLP / RNN 拖拽建模与代码导出 | 无 MoE 内部专家展开与真实路由实测、无预训练权重继承与拓扑副本回环 |
+| [LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory) | 100+ 固定架构模型的微调参数面板 | LLaMA-Factory 调训练超参不换模型内部图结构；Matrix Studio 改的是**模型本身的层拓扑与连接**，也可导出纯 torch 模型代码 |
+| [DeepForge](https://github.com/deepforge-dev/deepforge) / NAS 搜索 | 通用 DL 流水线环境 / 自动搜结构 | DeepForge 已多年未更新（Torch/Keras 时代）；NAS 是自动搜索而非手动直观设计 + 权重继承 |
+
+**Matrix Studio 的四个核心差异点：**
+1. **矩阵级内视**：连线粗细直接对应特征维度，层内部画出 Q/K/V/O 投影矩阵尺寸与 MoE 专家阵列；MoE 还能用真实 Router 权重跑 token 分配实测。
+2. **带层身份的权重继承**：每个 Transformer 层携带 `origin_layer_id`。你在界面上把第 7 层拖到第 2 层上面，继承预训练权重时它仍然取源模型第 7 层的训练参数——**重排层序不会把训练成果张冠李戴**。
+3. **零干扰外挂与自由拓扑**：视觉/音频接入默认使用零初始化门控（`tanh(gate)` 初值为 0）交叉注意力，初始时刻不扰动原预训练文本表现；`hidden` 端口支持多路跨层跳连与并联融合。
+4. **导出即完整闭环**：直接写出 `.pth` 或 `.safetensors` 权重 Checkpoint，并自动生成同名 `.graph.json` 拓扑副本；再导入时 100% 还原自定义 DAG（而不只是直线层堆叠）。
+
+---
+
+## 效果展示
+
+![MoE 专家展开与真实路由实测](docs/images/poster_2_moe_experts.png)
+
+![自由拓扑与多模态外挂](docs/images/poster_3_custom_graph.png)
+
+![工作流闭环](docs/images/poster_4_workflow.png)
+
+<details>
+<summary>查看更多真实界面截图（点击展开）</summary>
+
+- 完整三栏工作台：![工作台](docs/images/ui_studio_full.png)
+- 内部 Q/K/V/O 与专家矩阵图：![内部矩阵](docs/images/ui_moe_matrix_svg.png)
+- 显存与 RTX 5080 16GB 预算面板：![显存预算](docs/images/ui_vram_budget.png)
+</details>
+
+---
+
+## 功能特性一览
+
+- **可视化矩阵与维度表达**
+  - 连线粗细按 `√dim` 缩放，标签标出特征维度 D；文本 / 视觉 / 音频 / 控制流分色，跨层跳连线为虚线。
+  - 选中 Transformer 层显示内部矩阵图：`q_proj / k_proj / v_proj / o_proj` 尺寸条、RoPE / NoPE 与 QK-Norm 标记、MoE 路由门控、专家 `gate/up/down` 矩阵与共享专家色块。
+- **MoE 内部不同专家展示与实测**
+  - 画布节点卡片可直接展开专家矩阵网格（每个专家独立色卡 + G/U/D 矩阵条）和共享专家常驻区；展开时自动推开下层节点避免遮挡。
+  - 真实路由演示通过 `mmap` / `safe_open` 按需只读源权重的 `mlp.gate.weight`（自动兼容 Mixtral `block_sparse_moe.gate.weight`）和词嵌入行，对指定 token ID 计算 top-k 专家分配；也可纯模拟演示。无需把 3GB 模型加载进内存。
+- **自由拓扑与层序编辑**
+  - 层栈面板 HTML5 拖拽重排、节点右上角 ↑↓ 移动、画布自由摆放 + 一键顺序串联。
+  - **多输入端口**：`transformer_block.hidden`、`transformer_block.ctx`、`linear_proj.in`、`cross_attn_adapter.hidden/context` 支持接多条入线；四种融合方式（残差求和、可学习 Softmax 权重加权、平均、拼接后投影）。
+  - 维度不一致自动线性投影；序列长度不一致按文本位置自动对齐零填充；多个视觉/音频编码器可同时接入同一个 `ctx` 做联合交叉注意力。
+- **外挂组件库**
+  - 内置离线可实例化的 ViT 视觉塔（可冻结主干只训投影器）、Mel 音频塔（Conv1d 下采样 + Transformer）。
+  - 独立交叉注意力适配器、LLaVA 式 Token 序列拼接注入（LM Head 自动裁掉非文本 token 对齐 loss）。
+  - MTP 多 Token 预测头（键名兼容 Nightmare V4 `mtp.*`）与 **64D 层桥 → 动作/表情头**（对接 VRM 动作控制器思路）。
+- **多格式权重读写与继承**
+  - 输入支持：`.pth` / `.bin`（mmap 惰性读取）、单个 `.safetensors`、含分片 `.safetensors` 的 HuggingFace 模型目录。
+  - 键名兼容 MiniMind V4/V5、LLaMA 风格命名（`mlp.gate_proj/up_proj/down_proj`）以及 Mixtral `block_sparse_moe.*.w1/w2/w3` 映射。
+  - 两种生成方式：**继承源权重**或**纯随机初始化导出**；输出支持 `.pth` 与 `.safetensors`，原子写入、绝不覆盖源文件、自动计算 SHA-256。
+  - 粘贴 HuggingFace `config.json`（支持 `text_config` 嵌套、GQA、MoE 字段、`qwen3` QK-Norm 识别）一键生成模型主干图。
+- **验证与显存估算**
+  - meta 设备零内存构建全尺寸模型核对真实参数量与 canonical 键名；等拓扑缩尺在 CPU 上跑真实模块的多模态前向、反向梯度和纯文本回退验证。
+  - RTX 5080 16GB 训练显存估算：bf16 权重/梯度 + Muon（动量可放 CPU）或 AdamW 状态 + 激活与词表 logits 缓冲。
+- **导出纯 torch 自包含工程**
+  - 导出的 `model_custom.py` 合并了图结构推导与运行时模型，**只 import torch**（不依赖 transformers，也不依赖本工坊）。
+  - 同时导出 `migrate_weights.py`（权重继承 CLI）、`train_custom.py`（含 Newton-Schulz 正交化 Muon 实现、动量可放 CPU、bf16 与梯度累积）和说明文档。
+
+---
+
+## 快速开始
+
+环境：Python 3.10+，PyTorch 2.2+。不需要 Node.js，不需要编译前端。
+
+```bash
+git clone https://github.com/eerrtty2-bili/LLM-Matrix-Studio.git
+cd LLM-Matrix-Studio
+pip install -r requirements.txt
+```
+
+- **Windows**：双击 `start_studio.cmd`（会自动打开浏览器），或在命令行运行：
+
+```bash
+python -X utf8 app.py
+```
+
+- **macOS / Linux**：
+
+```bash
+chmod +x start_studio.sh
+./start_studio.sh
+# 或直接：python3 app.py
+```
+
+打开 **http://127.0.0.1:7865** 即可使用。默认只监听本机回环地址 `127.0.0.1`。可用环境变量 `MATRIX_STUDIO_PORT` 修改端口。
+
+### 内置 10 个预设
+
+| 预设 | 说明 |
+|---|---|
+| **多模态实验台 · 紧凑全要素**（默认推荐） | 6 层一屏看完：视觉 + 音频 ctx 接入、跨层跳连、256 维瓶颈旁路多路并联、MTP 与 64D 动作层桥 |
+| Nightmare V5 / V4 | 16 层 MoE（前 3 层 Hash 路由、8 专家 top-2 + 1 共享专家），分别对应 64k 与 6400 词表 |
+| V5 + 视觉 / V5 + 音频 / 全模态直播脑 | 展示零初始化门控交叉注意力、独立适配器与多模态组合 |
+| MiniMind 原版 | 768d / 8 层 Dense SwiGLU、权重绑定 |
+| 通用开源风格 | 16 头 / 4 KV 头 GQA，交替 Dense 与 MoE，无 Clamp、无 QK-Norm（适合 LLaMA/Qwen 风格实验） |
+| 异构混排 + 多尺度旁路 | Dense / Hash-MoE / 16 专家 MoE 混排 + 旁路降维残差融合 |
+
+如果你的本机没有 Nightmare V5 权重，对应的「V5 SFT / V5 预训练」快捷按钮会自动隐藏；你可以：
+1. 用 `NIGHTMARE_V5_SFT` / `NIGHTMARE_V5_PRE` 环境变量指定自己的权重文件；或
+2. 在「从权重导入」里填入任意 `.pth` / `.safetensors` / HF 模型目录，或粘贴 `config.json`。
+
+### 典型实验：给 V5 加视觉而尽量不破坏文本能力
+
+1. 载入预设 **V5 + 视觉识别外挂**。
+2. 点顶部 **PyTorch 验证**：先跑通 meta 全尺寸参数核对 + 缩尺前后向冒烟。
+3. 点顶栏金色按钮 **导出权重**：
+   - 源权重填你的 V5 SFT `.pth`；模式选「按层身份 `origin_layer_id`」。
+   - 点击生成：模型会把全部 V5 文本层和词表权重继承过来，视觉塔 / 投影 / 交叉注意力参数新初始化，且交叉注意力门控初值为 `0`（`tanh(0)=0`）。
+   - 同时生成 `<新文件名>.graph.json` 拓扑文件。下次在「从权重导入」里选这个新权重文件，会**完整还原你的整张自定义拓扑图**。
+
+也可以不继承源权重，勾选「纯新初始化导出」直接生成一份全新的初始权重。
+
+---
+
+## 代码结构与二次开发
+
+```
+app.py              Flask 服务与 REST API（分析、验证、路由实测、后台权重任务、导出）
+graph_schema.py     节点规格（NODE_SPECS）、形状推导、参数量公式、显存估算、多输入融合计划
+runtime_model.py    自包含 PyTorch 运行时 GraphModel、FusionModule、WeightsReader（pth/safetensors）、权重继承
+presets.py          10 个内置预设、HF config.json 解析与反向重建
+codegen.py          把 graph_schema + runtime_model 合并导出为自包含 model_custom.py，以及训练/迁移模板
+static/             原生 HTML / CSS / JavaScript 前端（画布、SVG 贝塞尔连线、层栈、矩阵 SVG 图）
+start_studio.cmd    Windows 一键启动
+start_studio.sh     macOS / Linux 一键启动
+docs/images/        海报与界面配图
+docs/promo_copy.md  推广文案参考
+```
+
+**新增一种节点类型**需要同步四处（都有清晰的命名约定）：
+1. `graph_schema.py` → `NODE_SPECS` 添加端口与参数表单描述，并在 `analyze_graph` 中补充形状推导与参数量公式（参数量测试与 meta 实例化严格核对）。
+2. `runtime_model.py` → 在 `GraphModel.__init__` 的节点分支中构建对应的 `nn.Module`，在 `forward` 中实现该节点的执行逻辑；如需保存权重，设置 `_build_canonical_map` 的键前缀。
+3. `presets.py` → 在预设或布局函数中选用新节点。
+4. 前端无需单独写表单代码：右侧属性表单会自动根据 `NODE_SPECS.params` 生成；特殊可视化卡片可在 `static/app.js` 的 `nodeBodySummary` / `renderInspectorProps` 中扩展。
+
+---
+
+## 已知边界（诚实说明）
+
+- **支持的主干语义范围**：内置 Transformer 层基于 Pre-Norm + 因果 GQA + RoPE（可选 NoPE）+ SwiGLU（可选 Clamp）与 MoE。暂不含原生 MLA（多头潜在注意力）、线性注意力 / Mamba、稀疏注意力内核；你可以用现有节点组合逼近结构做拓扑与权重继承实验，但不等同于原论文算子。
+- **HF config 导入与权重继承命名**：LLaMA / Qwen2（Dense）、MiniMind / Nightmare、Mixtral 风格的 `model.layers.*` 键名映射已测试；Qwen2-MoE 等命名差异较大的模型可能需要自定义键映射（当前未内置）。
+- **内置视觉/音频塔权重**：默认随机初始化（默认冻结视觉主干、训练投影器，交叉注意力零门控启动），不是预训练好的 CLIP / Whisper 权重。想获得真正的图像/音频理解能力，仍需要用图文/语音数据训练对齐，或替换为你自己的预训练编码器实现。
+- **训练脚本定位**：导出的 `train_custom.py` 是便于原型验证的紧凑单卡参考实现（支持 JSONL 文本 SFT、可选逐样本 `image` / `mel` 字段、Muon CPU 动量、bf16），**不是**生产级分布式预训练框架，也不包含分桶 packing 与大模型 ZeRO/FSDP 分片。正式长训建议把导出的模型结构接回你自己的成熟训练器与数据评测门禁。
+- **安全与存储**：所有权重继承默认只读打开源文件，且拒绝输出路径等于源路径。`exports/` 目录已在 `.gitignore` 中忽略，防止把生成的大权重误提交到 Git。
+
+## 相关项目
+
+- [MiniMind](https://github.com/jingyaogong/minimind) — 轻量 LLM 开源项目（Apache-2.0），本项目的 Dense 预设与词表结构兼容 MiniMind 生态。
+- [NightmareV5](https://github.com/eerrtty2-bili/NightmareV5) — 作者基于 MiniMind 生态训练的 64k 词表 MoE 直播对话模型，本工坊提供了它的默认预设与参数级兼容支持。
+
+## License
+
+[Apache License 2.0](LICENSE)

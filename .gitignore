@@ -1,0 +1,26 @@
+# 忽略 Python 缓存与运行产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# 忽略导出产物与权重文件，绝不把大权重提交进 Git
+exports/
+checkpoints/
+out_custom/
+*.pth
+*.bin
+*.safetensors
+*.tmp
+*.part.safetensors
+
+# 本地配置与系统文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.claude/
+*.log

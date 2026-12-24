@@ -1,0 +1,2548 @@
+/* Matrix Studio 前端主逻辑（原生 JS，零外部依赖） */
+(() => {
+  const LS_KEY = "matrix_studio_graph_v1";
+  const NODE_W = 236;
+  const EXPANDED_W = 460;
+  const EXPERT_COLORS = ["#38bdf8", "#a78bfa", "#f472b6", "#fb923c", "#fbbf24", "#34d399", "#2dd4bf", "#818cf8", "#f87171", "#a3e635", "#e879f9", "#60a5fa", "#facc15", "#4ade80", "#c084fc", "#fb7185"];
+  const MULTI_PORTS = new Set([
+    "transformer_block:hidden", "transformer_block:ctx", "linear_proj:in",
+    "cross_attn_adapter:hidden", "cross_attn_adapter:context",
+  ]);
+  const FUSION_LABELS = { sum: "求和", mean: "平均", weighted: "加权", concat_proj: "拼接投影" };
+
+  const state = {
+    specs: {},
+    defaultGlobals: {},
+    knownPaths: {},
+    presets: [],
+    graph: null,
+    analysis: null,
+    selectedNodeId: null,
+    selectedEdgeId: null,
+    pan: { x: 120, y: 20 },
+    zoom: 0.75,
+    showEdgeLabels: true,
+    stackOpen: false,
+    undoStack: [],
+    portOffsets: {},
+    nodeEls: new Map(),
+    edgeEls: new Map(),
+    lastVerify: null,
+    lastExport: null,
+    verifyRunning: false,
+    importPreview: null,
+    mig: { source: "", out: "", mode: "origin", dtype: "fp16", overwrite: false, post_check: false },
+    exp: { target_dir: "" },
+    migPolling: null,
+    verCheckpoint: "",
+    moeExpanded: new Set(),
+    moeDemo: {},
+    moeCkptPath: "",
+    moeTokensStr: "",
+    moeBusy: {},
+    ckpt: { srcMode: "inherit", source: "", out: "", layerMode: "origin", dtype: "fp16", overwrite: false },
+    lastCkptResult: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const viewport = $("canvas-viewport");
+  const world = $("world");
+  const nodesLayer = $("nodes-layer");
+  const edgesGroup = $("edges-group");
+  const edgeLabelsLayer = $("edge-labels-layer");
+  const tempWire = $("temp-wire");
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  function fmtParams(n) {
+    n = Number(n) || 0;
+    if (n >= 1e9) return (n / 1e9).toFixed(3) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(n);
+  }
+
+  function fmtGb(g) { return Number(g || 0).toFixed(2) + " GB"; }
+
+  function uid(prefix = "n") {
+    return prefix + "_" + Math.random().toString(36).slice(2, 8);
+  }
+
+  function toast(msg, kind = "") {
+    if (state.readOnlyShot) return;
+    const box = $("toasts");
+    const el = document.createElement("div");
+    el.className = "toast " + kind;
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .3s"; }, 3600);
+    setTimeout(() => el.remove(), 4000);
+  }
+
+  function snapshot() {
+    if (!state.graph) return;
+    state.undoStack.push(JSON.stringify(state.graph));
+    if (state.undoStack.length > 50) state.undoStack.shift();
+  }
+
+  function undo() {
+    if (!state.undoStack.length) { toast("没有可撤销的操作"); return; }
+    const prev = JSON.parse(state.undoStack.pop());
+    state.graph = prev;
+    if (state.selectedNodeId && !getNode(state.selectedNodeId)) state.selectedNodeId = null;
+    state.selectedEdgeId = null;
+    refreshAll();
+    toast("已撤销一步");
+  }
+
+  function saveLocal() {
+    if (state.readOnlyShot) return;
+    clearTimeout(saveLocal._t);
+    saveLocal._t = setTimeout(() => {
+      try { localStorage.setItem(LS_KEY, JSON.stringify(state.graph)); } catch (e) {}
+    }, 400);
+  }
+
+  function getNode(nid) { return state.graph?.nodes.find((n) => n.id === nid) || null; }
+  function getSpec(type) { return state.specs[type] || { label: type, params: [], inputs: [], outputs: [], color: "#38bdf8", category: "backbone" }; }
+
+  function effParam(node, key, fallback = 0) {
+    const v = node.params?.[key];
+    if (v !== null && v !== undefined && v !== "") return v;
+    const gv = state.graph.globals?.[key];
+    return gv !== undefined && gv !== null ? gv : fallback;
+  }
+
+  // ==================== 初始化 ====================
+  async function init() {
+    const meta = await fetch("/api/meta").then((r) => r.json());
+    state.specs = meta.specs;
+    state.defaultGlobals = meta.default_globals;
+    state.knownPaths = meta.known_paths || {};
+    state.presets = meta.presets || [];
+    state.mig.source = state.knownPaths.v5_sft || "";
+    state.verCheckpoint = state.knownPaths.v5_sft || "";
+    state.moeCkptPath = state.knownPaths.v5_sft || "";
+    state.mig.out = defaultMigOutPath();
+
+    const sel = $("preset-select");
+    sel.innerHTML = state.presets.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+    sel.value = "playground";
+
+    const qp = new URLSearchParams(location.search);
+    state.readOnlyShot = qp.get("shot") === "1";
+    const qpPreset = qp.get("preset");
+    let initial = null;
+    let fromPresetParam = false;
+    try {
+      if (qpPreset) {
+        const all = await fetch("/api/presets").then((r) => r.json());
+        const target = all.presets.find((p) => p.id === qpPreset);
+        if (target) { initial = JSON.parse(JSON.stringify(target.graph)); fromPresetParam = true; }
+      }
+    } catch (e) {}
+    if (!initial) {
+      try {
+        const saved = localStorage.getItem(LS_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed && Array.isArray(parsed.nodes) && parsed.nodes.length && parsed.globals) initial = parsed;
+        }
+      } catch (e) {}
+    }
+    if (!initial) {
+      const all = await fetch("/api/presets").then((r) => r.json());
+      const target = all.presets.find((p) => p.id === "playground") || all.presets[0];
+      initial = JSON.parse(JSON.stringify(target.graph));
+    } else if (!fromPresetParam && !state.readOnlyShot) {
+      setTimeout(() => toast("已恢复浏览器上次编辑的图（左上角可载入预设模板）"), 600);
+    }
+    state.graph = initial;
+    if (window.innerWidth < 1120 || viewport.clientWidth < 360) {
+      state.stackOpen = false;
+      $("main-layout").classList.add("hide-left");
+    }
+    renderGlobalForm();
+    renderPalette();
+    bindEvents();
+    window.addEventListener('resize', () => {
+      clearTimeout(window._msResizeT);
+      window._msResizeT = setTimeout(() => {
+        if (viewport.clientWidth < 290) { $('main-layout').classList.add('hide-left'); }
+      }, 200);
+    });
+    await refreshAll(true);
+    // 可用性：本机没有检测到的预训练权重时隐藏对应快捷按钮
+    if (!state.knownPaths.v5_sft) {
+      for (const id of ["import-quick-sft", "ckpt-quick-sft"]) if ($(id)) $(id).style.display = "none";
+    }
+    if (!state.knownPaths.v5_pre) {
+      for (const id of ["import-quick-pre", "ckpt-quick-pre"]) if ($(id)) $(id).style.display = "none";
+    }
+    if (fromPresetParam && [...$("preset-select").options].some((o) => o.value === qpPreset)) $("preset-select").value = qpPreset;
+    if (qp.get("hide_topbar") === "1") document.body.classList.add("hide-topbar");
+    if (qp.get("expand_only")) {
+      state.moeExpanded.clear();
+      for (const nid of qp.get("expand_only").split(",")) if (getNode(nid)) state.moeExpanded.add(nid);
+      renderNodes(); renderEdges(); compactMainChainPositions();
+    } else if (qp.get("expand_moe") === "1") {
+      for (const n of state.graph.nodes) {
+        if (n.type === "transformer_block" && (n.params?.ffn_type || "moe") !== "dense") state.moeExpanded.add(n.id);
+      }
+      renderNodes(); renderEdges(); compactMainChainPositions();
+    }
+    if (qp.get("hide_right") === "1") $("main-layout").classList.add("hide-right");
+    if (qp.get("select")) state.selectedNodeId = qp.get("select");
+    if (state.selectedNodeId) renderNodes(), renderEdges(), renderInspectorProps();
+    if (qp.get("tab")) switchRightTab(qp.get("tab"));
+    if (qp.get("clean") === "1") { $("main-layout").classList.add("hide-left"); }
+    if (qp.get("focus")) {
+      if (qp.get("zoom")) state.zoom = Number(qp.get("zoom")) || 0.85;
+      centerOnNode(qp.get("focus"));
+    } else if (qp.get("fit") === "1") {
+      fitView();
+    } else {
+      fitReadable();
+    }
+    if (qp.get("demo_moe")) {
+      await runMoeDemo(qp.get("demo_moe"), qp.get("demo_mode") || "sim");
+    }
+    if (qp.get("insp_anchor") === "1") {
+      setTimeout(() => {
+        const box = $("rtab-props");
+        const el = document.getElementById("moe-demo-card");
+        if (el && box) box.scrollTop = el.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop - 6;
+      }, 120);
+    } else if (qp.get("insp_scroll")) {
+      setTimeout(() => { $("rtab-props").scrollTop = Number(qp.get("insp_scroll")) || 0; }, 120);
+    }
+  }
+
+  function defaultMigOutPath() {
+    const base = (state.knownPaths.export_root || ".") .replace(/[\\/]+$/, "");
+    return `${base}\\weights\\custom_init_${new Date().toISOString().slice(11, 19).replace(/:/g, "")}.pth`;
+  }
+
+  async function checkDefaultPresetKeys() {
+    // 启动后静默跑一次轻量 analyze，无需额外请求
+  }
+
+  async function loadPresetById(pid) {
+    const all = await fetch("/api/presets").then((r) => r.json());
+    const p = all.presets.find((x) => x.id === pid);
+    if (!p) return;
+    snapshot();
+    state.graph = JSON.parse(JSON.stringify(p.graph));
+    state.selectedNodeId = null;
+    state.selectedEdgeId = null;
+    state.undoStack = [];
+    state.moeExpanded.clear();
+    state.moeDemo = {};
+    refreshAll(true).then(() => fitReadable());
+    toast(`已载入预设：${p.name}`, "success");
+  }
+
+  // ==================== 全局表单与组件库 ====================
+  const GLOBAL_FIELDS = [
+    { key: "hidden_size", label: "隐藏维度 D", type: "number" },
+    { key: "vocab_size", label: "词表大小 V", type: "number" },
+    { key: "seq_len", label: "参考序列长度", type: "number" },
+    { key: "micro_batch_size", label: "微批大小 bs", type: "number" },
+    { key: "num_attention_heads", label: "Q 注意力头数", type: "number" },
+    { key: "num_key_value_heads", label: "KV 头数 (GQA)", type: "number" },
+    { key: "head_dim", label: "每头维度 head_dim", type: "number" },
+    { key: "intermediate_size", label: "Dense 中间维", type: "number" },
+    { key: "num_experts", label: "专家数 E", type: "number" },
+    { key: "num_experts_per_tok", label: "激活专家 top_k", type: "number" },
+    { key: "moe_intermediate_size", label: "专家中间维", type: "number" },
+    { key: "n_shared_experts", label: "共享专家数", type: "number" },
+    { key: "shared_expert_intermediate_size", label: "共享专家中间维", type: "number", span2: true },
+    { key: "optimizer", label: "优化器 (显存估算)", type: "select", options: [{ value: "muon", label: "Muon (推荐)" }, { value: "adamw", label: "AdamW" }], span2: true },
+  ];
+
+  function renderGlobalForm() {
+    const g = state.graph.globals;
+    let html = "";
+    for (const f of GLOBAL_FIELDS) {
+      const span = f.span2 ? " span2" : "";
+      html += `<div class="g-field${span}"><label title="${esc(f.label)}">${esc(f.label)}</label>`;
+      if (f.type === "select") {
+        html += `<select data-gkey="${f.key}">` + f.options.map((o) => `<option value="${o.value}" ${g[f.key] === o.value ? "selected" : ""}>${esc(o.label)}</option>`).join("") + `</select>`;
+      } else {
+        html += `<input type="number" data-gkey="${f.key}" value="${esc(g[f.key])}" step="${f.key === "micro_batch_size" ? 1 : 1}" />`;
+      }
+      html += `</div>`;
+    }
+    html += `<label class="g-check" title="Muon 动量存 CPU 内存以节省 16GB 显存"><input type="checkbox" data-gcheck="muon_momentum_cpu" ${g.muon_momentum_cpu ? "checked" : ""}/> Muon 动量放 CPU</label>`;
+    html += `<label class="g-check" title="重计算激活以进一步省显存"><input type="checkbox" data-gcheck="gradient_checkpointing" ${g.gradient_checkpointing ? "checked" : ""}/> 梯度检查点估算</label>`;
+    $("global-form").innerHTML = html;
+  }
+
+  const PALETTE_GROUPS = [
+    { title: "主干与输入", types: ["embed_tokens", "transformer_block"] },
+    { title: "维度与归一化", types: ["linear_proj", "rms_norm"] },
+    { title: "连接与融合方式", types: ["cross_attn_adapter", "token_concat_inject", "merge_add", "merge_concat"] },
+    { title: "视觉 / 音频外挂", types: ["vision_encoder", "audio_encoder"] },
+    { title: "输出与外挂头", types: ["lm_head", "mtp_head", "motion_bridge"] },
+  ];
+
+  function renderPalette() {
+    let html = "";
+    for (const grp of PALETTE_GROUPS) {
+      html += `<div class="palette-group-title">${esc(grp.title)}</div>`;
+      for (const t of grp.types) {
+        const sp = getSpec(t);
+        html += `<div class="palette-item" draggable="true" data-palette-type="${t}" title="${esc(sp.desc || "")}">
+          <span class="palette-dot" style="background:${sp.color}"></span>
+          <span class="palette-name">${esc(sp.label)}</span>
+          <span class="palette-add">+</span>
+        </div>`;
+      }
+    }
+    $("palette").innerHTML = html;
+  }
+
+  // ==================== 分析刷新 ====================
+  let analyzeSeq = 0;
+  async function runAnalyze() {
+    const seq = ++analyzeSeq;
+    const res = await fetch("/api/analyze", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ graph: state.graph }),
+    }).then((r) => r.json()).catch(() => null);
+    if (!res || seq !== analyzeSeq || res.error) return null;
+    state.analysis = res;
+    return res;
+  }
+
+  async function refreshAll(initial = false) {
+    await runAnalyze();
+    renderNodes();
+    renderEdges();
+    renderStackList();
+    renderAllRightTabs();
+    renderVramPill();
+    applyTransform();
+    saveLocal();
+  }
+
+  // 仅轻量重渲染（用于参数变化，避免闪烁）
+  async function refreshLight() {
+    await runAnalyze();
+    renderNodes();
+    renderEdges();
+    renderStackList();
+    renderAllRightTabs();
+    renderVramPill();
+    applyTransform();
+    saveLocal();
+  }
+
+  function renderVramPill() {
+    if (!state.analysis) return;
+    const v = state.analysis.stats.vram;
+    const pill = $("vram-pill");
+    const ratio = v.ratio;
+    pill.className = "vram-pill" + (ratio > 1 ? " over" : ratio > 0.85 ? " warn" : "");
+    pill.textContent = `训练显存估算 ${v.total_gb.toFixed(1)} / ${v.budget_gb.toFixed(0)} GB`;
+    pill.title = v.note;
+  }
+
+  // ==================== 节点渲染 ====================
+  function barRow(label, val, maxVal, color, dimText) {
+    const pct = Math.max(3, Math.min(100, (Number(val || 1) / Math.max(1, Number(maxVal || 1))) * 100));
+    return `<div class="mbar-row"><span class="mbar-label">${esc(label)}</span>
+      <div class="mbar-track"><div class="mbar-fill" style="width:${pct.toFixed(1)}%;background:${color}"></div></div>
+      <span>${esc(dimText || val)}</span></div>`;
+  }
+
+  function nodeBodySummary(n, anNode) {
+    const p = n.params || {};
+    const outM = anNode?.outputs?.out || anNode?.outputs?.logits;
+    const shapeText = outM ? (outM.kind === "logits" ? `[B, L_text, ${outM.dim}]` : `[B, ${outM.seq || "L"}, ${outM.dim}]`) : "aux head";
+    if (n.type === "transformer_block") {
+      const D = Number(effParam(n, "hidden_size", state.graph.globals.hidden_size));
+      const ft = p.ffn_type || "moe";
+      const qd = effParam(n, "num_attention_heads", 16) * effParam(n, "head_dim", 96);
+      const kvd = effParam(n, "num_key_value_heads", 8) * effParam(n, "head_dim", 96);
+      const ffnW = ft === "dense" ? effParam(n, "intermediate_size", 4096) : effParam(n, "moe_intermediate_size", 2048);
+      const maxW = Math.max(D, qd, ffnW);
+      const ftBadge = ft === "moe" ? "MoE" : ft === "hash_moe" ? "Hash-MoE" : "Dense";
+      let badges = `<span class="nbadge cyan">${ftBadge}</span><span class="nbadge">D=${D}</span>`;
+      if (ft === "moe") badges += `<span class="nbadge">${effParam(n, "num_experts", 8)}专家·top${effParam(n, "num_experts_per_tok", 2)}</span>`;
+      else if (ft === "hash_moe") badges += `<span class="nbadge">${effParam(n, "num_experts", 8)}专家·哈希</span>`;
+      if (Number(effParam(n, "n_shared_experts", 0)) > 0 && ft !== "dense") badges += `<span class="nbadge green">+${effParam(n, "n_shared_experts", 1)}共享</span>`;
+      const ctxLinks = (state.graph.edges || []).filter((e) => e.target === n.id && e.targetPort === "ctx");
+      if (ctxLinks.length === 1) badges += `<span class="nbadge violet">ctx 交叉注意力</span>`;
+      if (ctxLinks.length > 1) badges += `<span class="nbadge violet">多源ctx×${ctxLinks.length}联合</span>`;
+      const hiddenLinks = (state.graph.edges || []).filter((e) => e.target === n.id && e.targetPort === "hidden");
+      if (hiddenLinks.length > 1) badges += `<span class="nbadge green" title="多路输入融合：${esc(FUSION_LABELS[p.fusion_mode || 'sum'] || p.fusion_mode)}">多路并联×${hiddenLinks.length}·${esc(FUSION_LABELS[p.fusion_mode || "sum"] || "求和")}</span>`;
+      return {
+        badges,
+        body: `<div class="matrix-bars">
+          ${barRow("Q", qd, maxW, "#38bdf8", qd)}
+          ${barRow("KV", kvd, maxW, "#818cf8", kvd)}
+          ${barRow(ft === "dense" ? "FFN" : "专家I", ffnW, maxW, "#22d3ee", ffnW)}
+        </div>`,
+        shapeText,
+      };
+    }
+    if (n.type === "linear_proj") {
+      const outDim = Number(p.out_dim || 64);
+      const e = state.analysis?.edges || {};
+      const inEdge = (state.graph.edges || []).find((ed) => ed.target === n.id && ed.targetPort === "in");
+      const inDim = inEdge && e[inEdge.id] ? e[inEdge.id].dim : outDim;
+      const mx = Math.max(inDim, outDim, 1);
+      return {
+        badges: `<span class="nbadge cyan">投影变换</span>`,
+        body: `<div class="matrix-bars">
+          ${barRow("输入", inDim, mx, "#64748b", inDim)}
+          ${barRow("输出", outDim, mx, "#818cf8", outDim)}
+        </div>`,
+        shapeText,
+      };
+    }
+    if (n.type === "vision_encoder") {
+      return {
+        badges: `<span class="nbadge violet">ViT 外挂</span>${p.freeze_encoder ? '<span class="nbadge green">主干冻结</span>' : ""}`,
+        body: `图像 token 数 ≈ ${anNode?.extra?.seq_tokens ?? "—"} × ${anNode?.outputs?.out?.dim || "?"}`,
+        shapeText: `[B, N_img, ${anNode?.outputs?.out?.dim || "?"}]`,
+      };
+    }
+    if (n.type === "audio_encoder") {
+      return {
+        badges: `<span class="nbadge amber">音频塔外挂</span>${p.freeze_encoder ? '<span class="nbadge green">主干冻结</span>' : ""}`,
+        body: `音频 token 数 ≈ ${anNode?.extra?.seq_tokens ?? "—"} × ${anNode?.outputs?.out?.dim || "?"}`,
+        shapeText: `[B, N_aud, ${anNode?.outputs?.out?.dim || "?"}]`,
+      };
+    }
+    if (n.type === "embed_tokens") {
+      return { badges: `<span class="nbadge cyan">Embedding</span>`, body: `V=${effParam(n, "vocab_size", 64000)} · 共享矩阵表`, shapeText };
+    }
+    if (n.type === "lm_head") {
+      return {
+        badges: `<span class="nbadge" style="color:#f9a8d4">Logits</span>${p.tie_embeddings ? '<span class="nbadge green">权重绑定</span>' : ""}${p.strip_injected !== false ? '<span class="nbadge cyan">自动裁非文本</span>' : ""}`,
+        body: `输出维度 V = ${anNode?.outputs?.logits?.dim || "?"}`, shapeText,
+      };
+    }
+    if (n.type === "cross_attn_adapter") {
+      return { badges: `<span class="nbadge violet">Cross-Attn</span>`, body: `门控 tanh(${p.gate_init ?? 0}) · ${p.num_heads || 8} 头`, shapeText };
+    }
+    if (n.type === "token_concat_inject") {
+      return { badges: `<span class="nbadge violet">序列注入</span>`, body: p.position === "append" ? "拼在文本序列末尾 (append)" : "拼在文本序列前面 (prepend)", shapeText };
+    }
+    if (n.type === "merge_add") {
+      return { badges: `<span class="nbadge green">残差融合</span>`, body: `out = ${p.scale_a ?? 1}·a + ${p.scale_b ?? 1}·b${p.auto_project !== false ? " (自动投影)" : ""}`, shapeText };
+    }
+    if (n.type === "merge_concat") {
+      const dm = anNode?.outputs?.out?.dim || "?";
+      return { badges: `<span class="nbadge green">Concat</span>`, body: `通道维相加 → D=${dm}`, shapeText };
+    }
+    if (n.type === "motion_bridge") {
+      return { badges: `<span class="nbadge green">层桥</span>`, body: `桥宽 ${p.bridge_dim || 64}D · ${p.num_motion_channels || 9} 动作通道 · ${p.num_emotions || 16} 表情`, shapeText: `aux.motion` };
+    }
+    if (n.type === "mtp_head") {
+      return { badges: `<span class="nbadge green">MTP 辅助头</span>`, body: `额外预测 depth=${p.depth || 1} · 权重 ${p.loss_weight ?? 0.3}`, shapeText: `aux.mtp_logits` };
+    }
+    return { badges: `<span class="nbadge">Norm</span>`, body: "RMS 归一化，不改变维度", shapeText };
+  }
+
+  function moeEff(n, key, def) {
+    const v = n.params?.[key];
+    if (v !== null && v !== undefined && v !== "") return Number(v);
+    const gv = state.graph.globals?.[key];
+    return gv !== undefined && gv !== null ? Number(gv) : def;
+  }
+
+  function expertBarHtml(label, frac, color) {
+    return `<div class="exp-bar-row" title="${label}"><span>${label}</span><div class="exp-bar-track"><div style="width:${Math.max(8, Math.min(100, frac * 100)).toFixed(0)}%;height:100%;background:${color}"></div></div></div>`;
+  }
+
+  function renderMoeCanvasSection(n, anNode) {
+    if (n.type !== "transformer_block") return "";
+    const ft = n.params?.ffn_type || "moe";
+    if (ft === "dense") return "";
+    const E = moeEff(n, "num_experts", 8);
+    const NS = Math.max(0, moeEff(n, "n_shared_experts", 1));
+    const D = Number(effParam(n, "hidden_size", state.graph.globals.hidden_size)) || 1536;
+    const MI = moeEff(n, "moe_intermediate_size", 2048) || 2048;
+    const SI = moeEff(n, "shared_expert_intermediate_size", MI) || MI;
+    const demo = state.moeDemo[n.id];
+    if (!state.moeExpanded.has(n.id)) {
+      return `<button class="moe-open-strip" data-moe-toggle="${n.id}" title="展开查看每个专家的 gate/up/down 矩阵与路由分配">▸ 展开 ${E} 个专家矩阵${NS ? ` + ${NS} 共享专家` : ""}</button>`;
+    }
+    const maxCnt = demo ? Math.max(1, ...demo.experts.map((e) => e.count || 0)) : 1;
+    let html = `<div class="moe-panel">
+      <div class="moe-router-label">
+        <span>${ft === "hash_moe" ? "Hash 路由条 (token_id % " + E + ")" : "Router Gate 输出维度 " + E + " (Sqrt-Softplus 路由)"}</span>
+        <button class="link-btn" data-moe-toggle="${n.id}" style="font-size:10px">收起 ▾</button>
+      </div>
+      <div class="moe-router-bar">` + Array.from({ length: Math.min(E, 64) }, (_, i) =>
+        `<div class="moe-router-seg" style="background:${EXPERT_COLORS[i % EXPERT_COLORS.length]}" title="专家 ${i}">#${i}</div>`).join("") + `</div>`;
+
+    html += `<div class="exp-grid-canvas">`;
+    const showE = Math.min(E, 64);
+    for (let i = 0; i < showE; i++) {
+      const c = EXPERT_COLORS[i % EXPERT_COLORS.length];
+      const ed = demo?.experts?.find((x) => x.id === i);
+      const cnt = ed ? ed.count : null;
+      const hit = cnt !== null && cnt !== undefined && cnt > 0;
+      const loadPct = cnt !== null && cnt !== undefined ? (cnt / maxCnt) * 100 : 0;
+      html += `<div class="exp-box${hit ? " hit" : ""}" data-moe-detail="${n.id}" title="专家 #${i}: gate_proj ${D}×${MI}, up_proj ${D}×${MI}, down_proj ${MI}×${D}${ed ? ` | 演示命中 ${cnt} tokens` : ""}">
+        <div class="exp-head"><span style="color:${c}">● #${i}</span><span style="color:#94a3b8;font-size:9px">${cnt !== null && cnt !== undefined ? "×" + cnt : ""}</span></div>
+        <div class="exp-bars">
+          ${expertBarHtml("G", MI / Math.max(D, MI), c)}
+          ${expertBarHtml("U", MI / Math.max(D, MI), c)}
+          ${expertBarHtml("D", MI / Math.max(D, MI), "#64748b")}
+        </div>
+        <div class="exp-dim-txt">${D}↔${MI}</div>
+        <div class="exp-load-track"><div style="width:${loadPct.toFixed(0)}%;height:100%;background:${c}"></div></div>
+      </div>`;
+    }
+    html += `</div>`;
+    if (E > 64) html += `<div class="muted-small" style="margin-top:4px">其余 ${E - 64} 个专家省略绘制（共 ${E} 个专家）</div>`;
+
+    if (NS > 0) {
+      html += `<div class="moe-shared-wrap"><div class="moe-shared-title">共享专家 shared_experts × ${NS}（所有 token 始终激活，不经路由选择）</div><div style="display:grid;grid-template-columns:repeat(${Math.min(NS, 4)},1fr);gap:5px">`;
+      for (let s = 0; s < Math.min(NS, 4); s++) {
+        html += `<div style="border:1px solid rgba(52,211,153,.3);border-radius:5px;padding:4px 6px">
+          <div style="font-size:10px;color:#6ee7b7;font-family:var(--mono);font-weight:700">共享 #${s}</div>
+          <div class="exp-bars">${expertBarHtml("G", SI / Math.max(D, SI), "#34d399")}${expertBarHtml("U", SI / Math.max(D, SI), "#34d399")}${expertBarHtml("D", SI / Math.max(D, SI), "#10b981")}</div>
+          <div class="exp-dim-txt">${D}↔${SI}</div>
+        </div>`;
+      }
+      html += `</div></div>`;
+    }
+
+    const demoLine = demo ? `<div style="font-size:9.5px;color:#a7f3d0;margin-top:5px">${demo.mode === "simulated" ? "模拟" : "真实权重"}演示：共 ${demo.tokens_used?.length || demo.per_token?.length || 0} 个采样 token 的专家命中分布已标在卡片上</div>` : "";
+    html += `<div class="moe-ctrl-row">
+      <button class="mini-btn" data-moe-demo="sim" data-nid="${n.id}">模拟路由</button>
+      <button class="mini-btn" data-moe-demo="real" data-nid="${n.id}" title="mmap 只读 V5 权重的真实 Router 与词嵌入行做专家分配">真实 V5 路由实测</button>
+      <button class="mini-btn" data-moe-detail="${n.id}">右侧专家详情</button>
+    </div>${demoLine}</div>`;
+    return html;
+  }
+
+  function renderPortsHtml(n) {
+    const spec = getSpec(n.type);
+    const inPorts = spec.inputs || [];
+    const outPorts = spec.outputs || [];
+    let html = "";
+    const topIns = inPorts.filter((p) => (p.side || "top") === "top");
+    if (topIns.length) {
+      html += `<div class="ports-top" style="position:relative;height:24px">`;
+      topIns.forEach((p, i) => {
+        const leftPct = ((i + 1) / (topIns.length + 1)) * 100;
+        html += `<div class="port-handle in" data-port-node="${n.id}" data-port-id="${p.id}" data-port-dir="in" data-side="top"
+          title="输入端口: ${esc(p.label)}（从输出端口拖线到此）" style="left:${leftPct}%;top:6px;--port-color:${getSpec(n.type).color}"></div>
+          <div style="position:absolute;left:${leftPct}%;top:13px;transform:translateX(-50%);font-size:9px;font-family:var(--mono);color:#94a3b8;pointer-events:none">${esc(p.id)}</div>`;
+      });
+      html += `</div>`;
+    }
+    const leftIns = inPorts.filter((p) => p.side === "left");
+    if (leftIns.length) {
+      html += `<div style="padding:1px 0 3px 0;border-bottom:1px dashed rgba(148,163,184,0.1)">`;
+      for (const p of leftIns) {
+        html += `<div style="position:relative;height:20px;display:flex;align-items:center;padding-left:14px;font-size:10px;color:#a5b4fc">
+          <div class="port-handle in" data-port-node="${n.id}" data-port-id="${p.id}" data-port-dir="in" data-side="left"
+            title="输入端口: ${esc(p.label)}（从外挂编码器右侧输出拖线到此）" style="left:0px;top:50%;--port-color:#a78bfa"></div>
+          <span>${esc(p.label)}</span>
+        </div>`;
+      }
+      html += `</div>`;
+    }
+    return html;
+  }
+
+  function renderOutputsStrip(n) {
+    const spec = getSpec(n.type);
+    const outPorts = spec.outputs || [];
+    if (!outPorts.length) return "";
+    const bottomOuts = outPorts.filter((p) => (p.side || "bottom") === "bottom");
+    const rightOuts = outPorts.filter((p) => p.side === "right");
+    let html = `<div style="position:relative;height:24px;border-top:1px solid rgba(148,163,184,0.08)">`;
+    bottomOuts.forEach((p, i) => {
+      const leftPct = ((i + 1) / (bottomOuts.length + 1)) * 100;
+      html += `<div style="position:absolute;left:${leftPct}%;top:4px;transform:translateX(-50%);font-size:9px;font-family:var(--mono);color:#94a3b8;pointer-events:none">${esc(p.label)}</div>
+        <div class="port-handle out" data-port-node="${n.id}" data-port-id="${p.id}" data-port-dir="out" data-side="bottom"
+          title="输出端口: ${esc(p.label)}（按住拖到目标输入端口）" style="left:${leftPct}%;top:18px;--port-color:${getSpec(n.type).color}"></div>`;
+    });
+    rightOuts.forEach((p, i) => {
+      html += `<div style="position:absolute;right:12px;top:50%;transform:translateY(-50%);font-size:9px;font-family:var(--mono);color:#c4b5fd;pointer-events:none">${esc(p.label)} →</div>
+        <div class="port-handle out" data-port-node="${n.id}" data-port-id="${p.id}" data-port-dir="out" data-side="right"
+          title="输出端口: ${esc(p.label)}（按住拖到主干层的 ctx 输入端口）" style="left:100%;top:50%;--port-color:${getSpec(n.type).color}"></div>`;
+    });
+    html += `</div>`;
+    return html;
+  }
+
+  function renderNodes() {
+    const an = state.analysis;
+    const nodeErrMap = {};
+    if (an) {
+      for (const iss of an.issues) {
+        if (iss.level === "error" && iss.node_id) {
+          if (!nodeErrMap[iss.node_id]) nodeErrMap[iss.node_id] = [];
+          nodeErrMap[iss.node_id].push(iss.message);
+        }
+      }
+    }
+    const oldScroll = { pan: { ...state.pan }, zoom: state.zoom };
+    nodesLayer.innerHTML = "";
+    state.nodeEls.clear();
+    for (const n of state.graph.nodes) {
+      const spec = getSpec(n.type);
+      const anNode = an?.nodes?.[n.id];
+      const summ = nodeBodySummary(n, anNode);
+      const errs = nodeErrMap[n.id] || [];
+      const execIdx = anNode?.exec_index;
+      const isBlock = n.type === "transformer_block";
+      const card = document.createElement("div");
+      card.className = "node-card" + (state.moeExpanded.has(n.id) ? " moe-open" : "") + (state.selectedNodeId === n.id ? " selected" : "") + (errs.length ? " has-error" : "");
+      card.dataset.nid = n.id;
+      card.style.left = n.x + "px";
+      card.style.top = n.y + "px";
+      card.style.setProperty("--node-color", spec.color);
+      const leftInCount = (spec.inputs || []).filter((p) => p.side === "left").length;
+
+      let moveBtns = "";
+      if (isBlock) {
+        moveBtns = `<button class="node-move-btn" data-act="up" title="在主干中上移一层（重排执行顺序）">↑</button>
+          <button class="node-move-btn" data-act="down" title="在主干中下移一层（重排执行顺序）">↓</button>`;
+      }
+      const execBadge = isBlock && execIdx !== undefined && execIdx !== null ? `<span class="nbadge cyan" title="当前执行顺序第 ${execIdx + 1} 个 Transformer 层">执行#${execIdx + 1}</span>` : "";
+      const originBadge = isBlock && n.params?.origin_layer_id !== null && n.params?.origin_layer_id !== undefined && n.params?.origin_layer_id !== ""
+        ? `<span class="nbadge violet" title="继承权重时对应源模型的第 ${n.params.origin_layer_id + 1} 层 (index ${n.params.origin_layer_id})">源L${n.params.origin_layer_id}</span>` : "";
+      const ctxPortHeightNote = leftInCount ? "" : "";
+
+      card.innerHTML = `
+        <div class="node-head">
+          <span style="width:7px;height:7px;border-radius:50%;background:${spec.color};flex-shrink:0"></span>
+          <input class="node-title" data-title-node="${n.id}" value="${esc(n.name || spec.label)}" title="双击或点击改名" />
+          ${errs.length ? `<span class="node-err-mark" title="${esc(errs.join("\n"))}">!</span>` : ""}
+          ${moveBtns}
+          <button class="node-del-btn" data-act="del" title="删除节点 (Delete)">×</button>
+        </div>
+        ${renderPortsHtml(n)}
+        <div class="node-badges">${execBadge}${originBadge}${summ.badges}</div>
+        <div class="node-body">${summ.body}</div>
+        ${renderMoeCanvasSection(n, anNode)}
+        <div class="node-foot"><span>${fmtParams(anNode?.params_total || 0)}</span><span class="shape">${esc(summ.shapeText)}</span></div>
+        ${renderOutputsStrip(n)}
+      `;
+      nodesLayer.appendChild(card);
+      state.nodeEls.set(n.id, card);
+    }
+    measurePorts();
+  }
+
+  function measurePorts() {
+    state.portOffsets = {};
+    for (const n of state.graph.nodes) {
+      const card = state.nodeEls.get(n.id);
+      if (!card) continue;
+      n._h = card.offsetHeight || 120;
+      const offs = {};
+      const handles = card.querySelectorAll(".port-handle");
+      for (const h of handles) {
+        let x = 0, y = 0, el = h;
+        while (el && el !== card) {
+          x += el.offsetLeft;
+          y += el.offsetTop;
+          el = el.offsetParent;
+        }
+        // handle 使用 CSS transform translate(-50%,-50%) 居中，offsetLeft/Top 即为其圆心坐标
+        const dir = h.dataset.side;
+        const normal = dir === "top" ? [0, -1] : dir === "bottom" ? [0, 1] : dir === "left" ? [-1, 0] : [1, 0];
+        const key = `${h.dataset.portDir}:${h.dataset.portId}`;
+        offs[key] = { x: n.x + x, y: n.y + y, nx: normal[0], ny: normal[1] };
+      }
+      state.portOffsets[n.id] = offs;
+    }
+  }
+
+  // ==================== 连线渲染 ====================
+  function edgeStyleFor(ed, info) {
+    const mismatch = info?.mismatch;
+    const mod = info?.modality || "text";
+    let color = "#38bdf8";
+    if (mismatch) color = "#f87171";
+    else if (mod === "vision") color = "#a78bfa";
+    else if (mod === "audio") color = "#fbbf24";
+    else if (mod === "control") color = "#4ade80";
+    else if (mod === "mixed") color = "#67e8f9";
+    const dim = info?.dim || 512;
+    const w = Math.max(1.8, Math.min(16, 1.6 + 6.8 * Math.sqrt(Math.min(dim, 160000) / 1536)));
+    return { color, w, dim, mismatch };
+  }
+
+  function getPortPos(nid, portId, dir) {
+    const offs = state.portOffsets[nid];
+    if (offs && offs[`${dir}:${portId}`]) return offs[`${dir}:${portId}`];
+    const n = getNode(nid);
+    if (!n) return { x: 0, y: 0, nx: 1, ny: 0 };
+    return { x: n.x + NODE_W / 2, y: n.y + (dir === "out" ? 100 : 0), nx: 0, ny: dir === "out" ? 1 : -1 };
+  }
+
+  function bezierGeom(p1, p2) {
+    const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const k = Math.max(32, Math.min(190, dist * 0.42));
+    const c1 = { x: p1.x + p1.nx * k, y: p1.y + p1.ny * k };
+    const c2 = { x: p2.x + p2.nx * k, y: p2.y + p2.ny * k };
+    const d = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} C ${c1.x.toFixed(1)} ${c1.y.toFixed(1)}, ${c2.x.toFixed(1)} ${c2.y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+    const mx = 0.125 * p1.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * p2.x;
+    const my = 0.125 * p1.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * p2.y;
+    let tx = p2.x - c2.x, ty = p2.y - c2.y;
+    const tl = Math.hypot(tx, ty) || 1;
+    tx /= tl; ty /= tl;
+    return { d, mx, my, tx, ty };
+  }
+
+  function renderEdges() {
+    const edges = state.graph.edges || [];
+    const validIds = new Set(edges.map((e) => e.id));
+    for (const [eid, refs] of state.edgeEls.entries()) {
+      if (!validIds.has(eid)) {
+        refs.hit.remove(); refs.path.remove(); refs.arrow.remove(); refs.pill.remove();
+        state.edgeEls.delete(eid);
+      }
+    }
+    const svgNS = "http://www.w3.org/2000/svg";
+    for (const e of edges) {
+      let refs = state.edgeEls.get(e.id);
+      if (!refs) {
+        const path = document.createElementNS(svgNS, "path");
+        path.setAttribute("class", "edge-path");
+        const hit = document.createElementNS(svgNS, "path");
+        hit.setAttribute("class", "edge-hit");
+        const arrow = document.createElementNS(svgNS, "polygon");
+        const pill = document.createElement("div");
+        pill.className = "edge-pill";
+        edgesGroup.appendChild(path);
+        edgesGroup.appendChild(hit);
+        edgesGroup.appendChild(arrow);
+        edgeLabelsLayer.appendChild(pill);
+        refs = { path, hit, arrow, pill };
+        state.edgeEls.set(e.id, refs);
+      }
+      refs.hit.dataset.eid = e.id;
+      refs.path.dataset.eid = e.id;
+      refs.pill.dataset.eid = e.id;
+      const info = state.analysis?.edges?.[e.id];
+      const st = edgeStyleFor(e, info);
+      const selected = state.selectedEdgeId === e.id;
+      refs.path.setAttribute("stroke", st.color);
+      refs.path.setAttribute("stroke-width", selected ? st.w + 3 : st.w);
+      refs.path.setAttribute("stroke-opacity", selected ? "1" : "0.78");
+      refs.path.setAttribute("stroke-dasharray", st.mismatch ? "7 5" : (info?.skip ? "12 7" : ""));
+      refs.hit.setAttribute("stroke-width", Math.max(16, st.w + 8));
+      refs.arrow.setAttribute("fill", st.color);
+      refs.pill.className = "edge-pill" + (selected ? " selected" : "") + (st.mismatch ? " mismatch" : "");
+      refs.pill.style.borderColor = selected ? "" : st.color + "66";
+      refs.pill.style.color = st.mismatch ? "" : "#e2e8f0";
+      refs.pill.textContent = st.mismatch ? `⚠ ${st.dim}` : String(st.dim);
+      refs.pill.title = `连线 ${e.source} → ${e.target} · ${info?.shape || ""} · 点击查看/删除`;
+      refs.pill.style.display = state.showEdgeLabels ? "" : "none";
+      updateOneEdgeGeometry(e.id);
+    }
+  }
+
+  function updateOneEdgeGeometry(eid) {
+    const e = (state.graph.edges || []).find((x) => x.id === eid);
+    const refs = state.edgeEls.get(eid);
+    if (!e || !refs) return;
+    const p1 = getPortPos(e.source, e.sourcePort, "out");
+    const p2 = getPortPos(e.target, e.targetPort, "in");
+    const g = bezierGeom(p1, p2);
+    refs.path.setAttribute("d", g.d);
+    refs.hit.setAttribute("d", g.d);
+    const info = state.analysis?.edges?.[eid];
+    const w = edgeStyleFor(e, info).w;
+    const asz = Math.max(7, Math.min(15, w * 1.15));
+    const bw = asz * 0.58;
+    const tipX = p2.x, tipY = p2.y;
+    const bx = tipX - g.tx * asz, by = tipY - g.ty * asz;
+    const px = -g.ty, py = g.tx;
+    refs.arrow.setAttribute("points", `${tipX.toFixed(1)},${tipY.toFixed(1)} ${(bx + px * bw).toFixed(1)},${(by + py * bw).toFixed(1)} ${(bx - px * bw).toFixed(1)},${(by - py * bw).toFixed(1)}`);
+    refs.pill.style.left = g.mx + "px";
+    refs.pill.style.top = g.my + "px";
+  }
+
+  function updateAllEdgeGeometry() {
+    for (const eid of state.edgeEls.keys()) updateOneEdgeGeometry(eid);
+  }
+
+  function applyTransform() {
+    world.style.transform = `translate(${state.pan.x}px, ${state.pan.y}px) scale(${state.zoom})`;
+    viewport.style.backgroundSize = `${24 * state.zoom}px ${24 * state.zoom}px`;
+    viewport.style.backgroundPosition = `${state.pan.x}px ${state.pan.y}px`;
+    $("btn-zoom-reset").textContent = Math.round(state.zoom * 100) + "%";
+  }
+
+  function screenToWorld(clientX, clientY) {
+    const rect = viewport.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left - state.pan.x) / state.zoom,
+      y: (clientY - rect.top - state.pan.y) / state.zoom,
+    };
+  }
+
+  function fitReadable() {
+    const nodes = state.graph.nodes;
+    if (!nodes.length) return;
+    measurePorts();
+    const emb = nodes.find((n) => n.type === "embed_tokens") || nodes[0];
+    const blocks = nodes.filter((n) => n.type === "transformer_block").sort((a, b) => a.y - b.y);
+    const cutoffY = blocks.length > 4 ? blocks[4].y + 60 : (blocks[blocks.length - 1]?.y || emb.y + 600) + 100;
+    // 选顶部前 4 层附近所有节点（包含对应高度的外挂编码器），尽量同框清晰显示
+    let cluster = nodes.filter((n) => n.y <= cutoffY && n.y >= emb.y - 20);
+    const rightSide = nodes.filter((n) => n.x > (blocks[0]?.x || 620) + 380 && n.y <= cutoffY);
+    if (viewport.clientWidth > 1000) cluster = cluster.concat(rightSide);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of cluster) {
+      const w = state.nodeEls.get(n.id)?.offsetWidth || (state.moeExpanded.has(n.id) ? EXPANDED_W : NODE_W);
+      minX = Math.min(minX, n.x); minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + w); maxY = Math.max(maxY, n.y + (n._h || 135));
+    }
+    const bw = Math.max(300, maxX - minX), bh = Math.max(260, maxY - minY);
+    const vw = viewport.clientWidth, vh = viewport.clientHeight;
+    const z = Math.max(0.28, Math.min(0.92, Math.min((vw - 46) / bw, (vh - 110) / bh)));
+    state.zoom = z;
+    state.pan.x = vw / 2 - (minX + bw / 2) * z;
+    state.pan.y = Math.max(48, (vh - bh * z) / 2) - minY * z + 10;
+    applyTransform();
+  }
+
+  function fitView() {
+    const nodes = state.graph.nodes;
+    if (!nodes.length) return;
+    measurePorts();
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of nodes) {
+      const w = state.nodeEls.get(n.id)?.offsetWidth || (state.moeExpanded.has(n.id) ? EXPANDED_W : NODE_W);
+      minX = Math.min(minX, n.x); minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + w); maxY = Math.max(maxY, n.y + (n._h || 130));
+    }
+    const bw = maxX - minX, bh = maxY - minY;
+    const vw = viewport.clientWidth, vh = viewport.clientHeight;
+    const z = Math.max(0.1, Math.min(1.3, Math.min((vw - 70) / Math.max(1, bw), (vh - 70) / Math.max(1, bh))));
+    state.zoom = z;
+    state.pan.x = vw / 2 - (minX + bw / 2) * z;
+    state.pan.y = vh / 2 - (minY + bh / 2) * z;
+    applyTransform();
+  }
+
+  function centerOnNode(nid) {
+    const n = getNode(nid);
+    if (!n) return;
+    const vw = viewport.clientWidth, vh = viewport.clientHeight;
+    const cw = state.nodeEls.get(nid)?.offsetWidth || (state.moeExpanded.has(nid) ? EXPANDED_W : NODE_W);
+    state.pan.x = vw / 2 - (n.x + cw / 2) * state.zoom;
+    state.pan.y = vh / 2 - (n.y + 60) * state.zoom;
+    applyTransform();
+  }
+
+  // ==================== 层栈与重排 ====================
+  function renderStackList() {
+    const an = state.analysis;
+    if (!an) return;
+    const rows = an.block_order.map((bid, idx) => {
+      const n = getNode(bid);
+      if (!n) return "";
+      const ft = n.params?.ffn_type || "moe";
+      const orig = n.params?.origin_layer_id;
+      return `<div class="stack-row" draggable="true" data-stack-id="${bid}">
+        <span style="color:#64748b;font-size:11px">⠿</span>
+        <span class="stack-idx">#${idx + 1}</span>
+        <span class="stack-name" data-select-node="${bid}" title="点击选中该层并在右侧查看矩阵细节">${esc(n.name || bid)}</span>
+        ${orig !== null && orig !== undefined && orig !== "" ? `<span class="stack-origin" title="继承源权重第 ${orig} 层">L${orig}</span>` : `<span class="stack-origin" title="新插入的层，无原层身份">NEW</span>`}
+        <select class="stack-ffn" data-stack-ffn="${bid}" title="该层 FFN 类型">
+          <option value="moe" ${ft === "moe" ? "selected" : ""}>MoE</option>
+          <option value="hash_moe" ${ft === "hash_moe" ? "selected" : ""}>Hash-MoE</option>
+          <option value="dense" ${ft === "dense" ? "selected" : ""}>Dense</option>
+        </select>
+      </div>`;
+    }).join("");
+    $("stack-list").innerHTML = rows || `<div class="hint-text" style="padding:8px">当前图中没有 Transformer 主干层</div>`;
+  }
+
+  function uniqueEdgeId() { return uid("e"); }
+
+  function reorderBlocksTo(newIds, relayout = true) {
+    const an = state.analysis;
+    if (!an) return;
+    const oldIds = an.block_order.slice();
+    if (oldIds.length < 2) return;
+    const oldSet = new Set(oldIds);
+    const isBlockNode = (nid) => getNode(nid)?.type === "transformer_block";
+    const edges = state.graph.edges;
+
+    // 保存链头非 block 入边与链尾到最终 norm/lm_head 的出口
+    const firstOld = oldIds[0], lastOld = oldIds[oldIds.length - 1];
+    let entrySources = edges.filter((e) => e.target === firstOld && e.targetPort === "hidden" && !oldSet.has(e.source))
+      .map((e) => ({ source: e.source, sourcePort: e.sourcePort }));
+    if (!entrySources.length) {
+      const emb = state.graph.nodes.find((n) => n.type === "embed_tokens");
+      if (emb) entrySources = [{ source: emb.id, sourcePort: "out" }];
+    }
+    const finalNormIds = new Set(state.graph.nodes.filter((n) => n.type === "rms_norm" && an.nodes[n.id]?.is_final_norm).map((n) => n.id));
+    let exitTargets = edges.filter((e) => e.source === lastOld && e.target !== e.source && e.targetPort !== "ctx")
+      .filter((e) => ["in", "hidden", "a", "main"].includes(e.targetPort))
+      .filter((e) => getNode(e.target)?.type !== "motion_bridge" && getNode(e.target)?.type !== "cross_attn_adapter")
+      .map((e) => ({ target: e.target, targetPort: e.targetPort }));
+    if (!exitTargets.length) {
+      const fn = state.graph.nodes.find((n) => n.id === (state.graph.nodes.find((x) => x.type === "rms_norm" && an.nodes[x.id]?.is_final_norm)?.id));
+      if (fn) exitTargets = [{ target: fn.id, targetPort: "in" }];
+    }
+
+    // 移除 block→block 主干直连、链头旧入边、链尾旧主干出口；保留 motion_bridge 等旁路抽头
+    const keep = [];
+    const exitSet = new Set(exitTargets.map((t) => t.target + "|" + t.targetPort));
+    for (const e of edges) {
+      if (oldSet.has(e.source) && oldSet.has(e.target) && e.targetPort === "hidden") continue;
+      if (e.target === firstOld && e.targetPort === "hidden" && !oldSet.has(e.source)) continue;
+      if (e.source === lastOld && exitSet.has(e.target + "|" + e.targetPort)) continue;
+      keep.push(e);
+    }
+    let seq = 0;
+    const pushLink = (s, sp, t, tp) => keep.push({ id: uniqueEdgeId() + "_" + (++seq), source: s, sourcePort: sp, target: t, targetPort: tp });
+    for (const es of entrySources) pushLink(es.source, es.sourcePort, newIds[0], "hidden");
+    for (let i = 0; i < newIds.length - 1; i++) pushLink(newIds[i], "out", newIds[i + 1], "hidden");
+    for (const et of exitTargets) pushLink(newIds[newIds.length - 1], "out", et.target, et.targetPort);
+    state.graph.edges = keep;
+
+    if (relayout) {
+      const oldBlocks = oldIds.map(getNode).filter(Boolean);
+      const xs = oldBlocks.map((n) => n.x).sort((a, b) => a - b);
+      const baseX = xs.length ? xs[Math.floor(xs.length / 2)] : 620;
+      const baseY = oldBlocks.length ? Math.min(...oldBlocks.map((n) => n.y)) : 190;
+      const step = 148;
+      newIds.forEach((bid, i) => {
+        const n = getNode(bid);
+        if (n) { n.x = baseX; n.y = baseY + i * step; }
+      });
+    }
+  }
+
+  function moveBlockBy(nid, delta) {
+    if (!state.analysis) return;
+    const order = state.analysis.block_order.slice();
+    const idx = order.indexOf(nid);
+    if (idx < 0) return;
+    const ni = Math.max(0, Math.min(order.length - 1, idx + delta));
+    if (ni === idx) return;
+    snapshot();
+    order.splice(idx, 1);
+    order.splice(ni, 0, nid);
+    reorderBlocksTo(order, true);
+    refreshLight().then(() => { if (state.moeExpanded.size) compactMainChainPositions(); });
+    toast(`已将层移动到执行位置 #${ni + 1}（origin_layer_id 不变）`);
+  }
+
+  function wireSequentialChain() {
+    snapshot();
+    const an = state.analysis;
+    let order = an.block_order.slice();
+    const emb = state.graph.nodes.find((n) => n.type === "embed_tokens");
+    let norm = state.graph.nodes.find((n) => n.type === "rms_norm" && an.nodes[n.id]?.is_final_norm)
+      || state.graph.nodes.find((n) => n.type === "rms_norm");
+    const lms = state.graph.nodes.filter((n) => n.type === "lm_head");
+    const blockSet = new Set(order);
+    state.graph.edges = state.graph.edges.filter((e) => {
+      // 清理主干链相关旧边（保留 ctx 交叉注意力与 motion_bridge 等旁路抽头）
+      if (emb && e.source === emb.id && blockSet.has(e.target)) return false;
+      if (blockSet.has(e.source) && blockSet.has(e.target) && e.targetPort === "hidden") return false;
+      if (norm && blockSet.has(e.source) && e.target === norm.id && e.targetPort === "in") return false;
+      return true;
+    });
+    let k = 0;
+    const link = (s, sp, t, tp) => state.graph.edges.push({ id: uniqueEdgeId() + "_w" + (++k), source: s, sourcePort: sp, target: t, targetPort: tp });
+    if (emb && order.length) link(emb.id, "out", order[0], "hidden");
+    for (let i = 0; i < order.length - 1; i++) link(order[i], "out", order[i + 1], "hidden");
+    if (norm) {
+      if (order.length) link(order[order.length - 1], "out", norm.id, "in");
+      for (const lm of lms) link(norm.id, "out", lm.id, "hidden");
+    } else if (order.length) {
+      for (const lm of lms) link(order[order.length - 1], "out", lm.id, "hidden");
+    }
+    refreshLight();
+    toast("已按当前层栈顺序串联主干（保留 ctx 与层桥旁路连接）", "success");
+  }
+
+  // ==================== 增删改节点与连线 ====================
+  function addNodeOfType(type, wx, wy) {
+    snapshot();
+    const spec = getSpec(type);
+    const id = uid(type === "transformer_block" ? "blk" : "n");
+    let params = {};
+    for (const f of spec.params) params[f.key] = f.default;
+    if (type === "transformer_block") params.origin_layer_id = null;
+    const n = { id, type, name: spec.label + (type === "transformer_block" ? ` (新增)` : ""), x: Math.round(wx), y: Math.round(wy), params };
+    state.graph.nodes.push(n);
+    state.selectedNodeId = id;
+    state.selectedEdgeId = null;
+
+    let insertedOnMain = false;
+    if (type === "transformer_block" && state.analysis) {
+      // 自动把新层插入主干末端（最后一个 block 与下游主干节点之间）
+      const blocks = state.analysis.block_order.slice();
+      if (blocks.length) {
+        const lastId = blocks[blocks.length - 1];
+        const lastNode = getNode(lastId);
+        n.x = lastNode.x;
+        n.y = lastNode.y + 148;
+        const downstream = state.graph.edges.filter((e) => e.source === lastId && e.target !== n.id && e.targetPort !== "ctx"
+          && ["in", "hidden", "a", "main"].includes(e.targetPort)
+          && getNode(e.target)?.type !== "motion_bridge" && getNode(e.target)?.type !== "cross_attn_adapter");
+        if (downstream.length) {
+          const targets = downstream.map((e) => ({ target: e.target, targetPort: e.targetPort }));
+          const dIds = new Set(downstream.map((e) => e.id));
+          state.graph.edges = state.graph.edges.filter((e) => !dIds.has(e.id));
+          state.graph.edges.push({ id: uniqueEdgeId(), source: lastId, sourcePort: "out", target: id, targetPort: "hidden" });
+          for (const t of targets) state.graph.edges.push({ id: uniqueEdgeId(), source: id, sourcePort: "out", target: t.target, targetPort: t.targetPort });
+          insertedOnMain = true;
+        }
+      }
+    }
+    refreshLight().then(() => {
+      if (insertedOnMain) centerOnNode(n.id);
+      renderInspectorProps();
+    });
+    toast(type === "transformer_block" ? "已新增一层并自动接入主干末端（origin_layer_id=空，可在属性中指定）" : `已添加「${spec.label}」，请从端口拖线连接`);
+  }
+
+  function centerOnNewNodeIfNeeded(n) {
+    // 保持在当前视口，不做强制跳跃
+  }
+
+  function deleteNode(nid) {
+    snapshot();
+    state.graph.nodes = state.graph.nodes.filter((n) => n.id !== nid);
+    state.graph.edges = state.graph.edges.filter((e) => e.source !== nid && e.target !== nid);
+    if (state.selectedNodeId === nid) state.selectedNodeId = null;
+    refreshLight();
+    toast("已删除节点及其相连连线");
+  }
+
+  function cloneNode(nid) {
+    const src = getNode(nid);
+    if (!src) return;
+    snapshot();
+    const copyNode = JSON.parse(JSON.stringify(src));
+    copyNode.id = uid("c");
+    copyNode.x = src.x + 60;
+    copyNode.y = src.y + 40;
+    copyNode.name = (src.name || "节点") + " 副本";
+    if (copyNode.params && copyNode.type === "transformer_block") copyNode.params.origin_layer_id = null;
+    state.graph.nodes.push(copyNode);
+    state.selectedNodeId = copyNode.id;
+    refreshLight();
+    toast("已克隆节点（新层 origin_layer_id 已置空，避免误继承）");
+  }
+
+  function connectPorts(s, sp, t, tp) {
+    if (s === t) { toast("不允许节点直接连接自身形成环", "error"); return; }
+    const tn = getNode(t);
+    if (!tn) return;
+    const targetSpec = (getSpec(tn.type).inputs || []).find((p) => p.id === tp);
+    if (!targetSpec) { toast("目标端口无效", "error"); return; }
+    const sourceSpec = (getSpec(getNode(s).type).outputs || []).find((p) => p.id === sp);
+    if (!sourceSpec) { toast("源端口无效", "error"); return; }
+    const isMulti = MULTI_PORTS.has(tn.type + ":" + tp);
+    const dup = state.graph.edges.some((e) => e.source === s && e.sourcePort === sp && e.target === t && e.targetPort === tp);
+    if (dup) { toast("这条连接已经存在，无需重复连接"); return; }
+    snapshot();
+    if (isMulti) {
+      state.graph.edges.push({ id: uniqueEdgeId(), source: s, sourcePort: sp, target: t, targetPort: tp });
+      const cnt = state.graph.edges.filter((e) => e.target === t && e.targetPort === tp).length;
+      toast(cnt > 1 ? `已添加第 ${cnt} 路输入（并联/跳连）；融合方式可在该层属性中调整` : "已建立连接");
+    } else {
+      state.graph.edges = state.graph.edges.filter((e) => !(e.target === t && e.targetPort === tp));
+      state.graph.edges.push({ id: uniqueEdgeId(), source: s, sourcePort: sp, target: t, targetPort: tp });
+      toast("已建立连接（单输入端口已替换旧连线）");
+    }
+    state.selectedEdgeId = null;
+    state.selectedNodeId = t;
+    refreshLight();
+  }
+
+  // ==================== 右侧四个 Tab ====================
+  function switchRightTab(tab) {
+    document.querySelectorAll(".rtab").forEach((b) => b.classList.toggle("active", b.dataset.rtab === tab));
+    document.querySelectorAll(".rtab-body").forEach((b) => b.classList.toggle("active", b.id === "rtab-" + tab));
+  }
+
+  function renderAllRightTabs() {
+    renderInspectorProps();
+    renderCheckTab();
+    renderVerifyTabStatic();
+    renderExportTabStatic();
+  }
+
+  function renderInspectorProps() {
+    const box = $("rtab-props");
+    const prevScroll = box.scrollTop;
+    const an = state.analysis;
+    if (state.selectedEdgeId) {
+      const e = state.graph.edges.find((x) => x.id === state.selectedEdgeId);
+      if (e) {
+        const info = an?.edges?.[e.id];
+        box.innerHTML = `<div class="card">
+          <div class="card-title">选中的连线 <span class="nbadge">D=${info?.dim ?? "?"}</span></div>
+          <div class="kv-row"><span class="k">源节点</span><span class="v">${esc(getNode(e.source)?.name || e.source)}.${esc(e.sourcePort)}</span></div>
+          <div class="kv-row"><span class="k">目标节点</span><span class="v">${esc(getNode(e.target)?.name || e.target)}.${esc(e.targetPort)}</span></div>
+          <div class="kv-row"><span class="k">张量形状</span><span class="v">${esc(info?.shape || "")}</span></div>
+          <div class="kv-row"><span class="k">特征维度</span><span class="v">${info?.dim ?? "?"}</span></div>
+          <div class="btn-row"><button class="btn btn-danger" data-act="delete-selected-edge">删除此连线</button></div>
+        </div>`;
+        return;
+      }
+      state.selectedEdgeId = null;
+    }
+
+    const n = state.selectedNodeId ? getNode(state.selectedNodeId) : null;
+    if (!n) {
+      box.innerHTML = overviewHtml();
+      return;
+    }
+    const spec = getSpec(n.type);
+    const anNode = an?.nodes?.[n.id];
+    const nodeIssues = (an?.issues || []).filter((i) => i.node_id === n.id);
+
+    let formHtml = "";
+    for (const f of spec.params) {
+      const val = n.params?.[f.key];
+      formHtml += `<div class="param-field">`;
+      if (f.type === "boolean") {
+        formHtml += `<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" data-pkey="${f.key}" ${val ? "checked" : ""} /> ${esc(f.label)}</label>`;
+      } else if (f.type === "select") {
+        formHtml += `<label>${esc(f.label)}</label><select data-pkey="${f.key}">` +
+          f.options.map((o) => `<option value="${esc(o.value)}" ${String(val) === String(o.value) ? "selected" : ""}>${esc(o.label)}</option>`).join("") + `</select>`;
+      } else if (f.type === "number") {
+        const disp = val === null || val === undefined ? "" : val;
+        formHtml += `<label>${esc(f.label)}</label><input type="number" data-pkey="${f.key}" step="${f.step || (String(f.label).includes("eps") ? 1e-6 : 1)}" value="${disp}" placeholder="${f.nullable ? "留空 = 跟随全局/自动" : ""}" />`;
+      } else {
+        formHtml += `<label>${esc(f.label)}</label><input type="text" data-pkey="${f.key}" value="${esc(val ?? "")}" />`;
+      }
+      if (f.hint) formHtml += `<div class="param-hint">${esc(f.hint)}</div>`;
+      formHtml += `</div>`;
+    }
+
+    const ioHtml = buildNodeIoHtml(n);
+    const isMoE = n.type === "transformer_block" && (n.params?.ffn_type || "moe") !== "dense";
+    const matrixHtml = n.type === "transformer_block" ? `<div class="card"><div class="card-title">内部矩阵与专家结构图</div>${renderBlockMatrixSvg(n, anNode)}</div>` : "";
+    const moeDemoHtml = isMoE ? renderMoeDemoCard(n) : "";
+
+    box.innerHTML = `
+      <div class="card" style="border-left:3px solid ${spec.color}">
+        <div class="kv-row"><span class="k">节点类型</span><span class="v">${esc(spec.label)}</span></div>
+        <div class="kv-row"><span class="k">节点 ID</span><span class="v" style="font-size:10px">${esc(n.id)}</span></div>
+        <div class="param-field" style="margin-top:8px;margin-bottom:4px"><label>显示名称</label><input type="text" id="inspector-name-input" value="${esc(n.name || "")}" /></div>
+        <div class="hint-text">${esc(spec.desc || "")}</div>
+        <div class="btn-row">
+          <button class="btn" data-act="clone-node">克隆副本</button>
+          <button class="btn" data-act="center-node">定位到画布</button>
+          <button class="btn btn-danger" data-act="delete-node">删除节点</button>
+        </div>
+      </div>
+      ${nodeIssues.length ? `<div class="card">${nodeIssues.map((i) => `<div class="issue-item ${i.level}">${i.level === "error" ? "✕ " : "⚠ "}${esc(i.message)}</div>`).join("")}</div>` : ""}
+      <div class="card"><div class="card-title">参数设置</div>${formHtml || '<div class="muted-small">此节点无可调参数</div>'}</div>
+      ${matrixHtml}
+      ${moeDemoHtml}
+      <div class="card"><div class="card-title">连接与张量形状</div>${ioHtml}</div>
+    `;
+    box.scrollTop = prevScroll;
+  }
+
+  function renderMoeDemoCard(n) {
+    const demo = state.moeDemo[n.id];
+    const open = state.moeExpanded.has(n.id);
+    let resHtml = "";
+    if (demo) {
+      resHtml += `<div class="hint-text" style="margin-bottom:6px">${esc(demo.note || "")}</div>`;
+      const maxC = Math.max(1, ...demo.experts.map((e) => e.count || 0));
+      resHtml += `<div class="exp-detail-grid">`;
+      for (const ed of demo.experts) {
+        const c = EXPERT_COLORS[ed.id % EXPERT_COLORS.length];
+        const pct = ((ed.count / Math.max(1, demo.tokens_used?.length || 1)) * 100).toFixed(0);
+        resHtml += `<div class="exp-detail-card" style="border-left:3px solid ${c}">
+          <div style="display:flex;justify-content:space-between;font-family:var(--mono)"><b style="color:${c}">专家 #${ed.id}</b><span>命中 ${ed.count} 个</span></div>
+          <div class="exp-load-track" style="margin:4px 0"><div style="width:${(ed.count / maxC * 100).toFixed(0)}%;height:100%;background:${c}"></div></div>
+          <div style="color:#94a3b8;font-size:10px">路由占比 ${pct}% · 平均 top-k 权重 ${(ed.mean_weight * 100).toFixed(1)}%</div>
+          <div style="color:#64748b;font-size:9.5px;margin-top:2px;font-family:var(--mono)">样本 token: ${(ed.samples || []).slice(0, 5).join(", ") || "—"}</div>
+        </div>`;
+      }
+      resHtml += `</div>`;
+      if (demo.per_token?.length) {
+        resHtml += `<div class="muted-small" style="margin-top:9px;margin-bottom:3px">逐 token 专家分配（前 ${demo.per_token.length} 个）：</div>`;
+        for (const row of demo.per_token.slice(0, 12)) {
+          resHtml += `<div class="tok-route-row"><span style="color:#e2e8f0">token ${row.token} →</span>` +
+            row.experts.map((e) => `<span class="tok-pill" style="background:${EXPERT_COLORS[e.expert % EXPERT_COLORS.length]}">#${e.expert} ${(e.weight * 100).toFixed(1)}%</span>`).join("") +
+            `</div>`;
+        }
+      }
+    } else {
+      resHtml = `<div class="muted-small" style="margin-top:6px">点上方按钮后，这里会显示每个专家分到多少 token、平均权重及具体命中的 token 编号；画布上对应的专家卡片也会同步点亮并显示负载条。</div>`;
+    }
+    return `<div class="card" id="moe-demo-card">
+      <div class="card-title">MoE 内部专家与路由分配实测 <button class="link-btn" data-moe-toggle-insp="${n.id}">${open ? "在画布收起专家" : "在画布展开专家"}</button></div>
+      <div class="field-label" style="font-size:11px;color:var(--muted)">测试 token ID 列表（逗号或空格分隔，留空用内置 16 个样本）</div>
+      <input id="moe-tokens-input" class="text-input mono" style="width:100%;font-size:11px" value="${esc(state.moeTokensStr)}" placeholder="例如 11, 42, 105, 233, 1024, 4097" />
+      <div class="field-label" style="font-size:11px;color:var(--muted);margin-top:6px">真实权重 .pth 路径（实测时 mmap 只读 Router 和词嵌入行）</div>
+      <input id="moe-ckpt-path" class="text-input mono" style="width:100%;font-size:11px" value="${esc(state.moeCkptPath || state.knownPaths.v5_sft || "")}" />
+      <div class="btn-row">
+        <button class="btn" data-moe-act="sim" data-nid="${n.id}">模拟路由分布</button>
+        <button class="btn btn-accent" data-moe-act="real" data-nid="${n.id}">用真实权重实测</button>
+      </div>
+      ${resHtml}
+    </div>`;
+  }
+
+  function overviewHtml() {
+    const an = state.analysis;
+    const s = an?.stats;
+    return `<div class="card">
+      <div class="card-title">${esc(state.graph.name || "未命名设计")}</div>
+      <div class="hint-text" style="margin-top:0">点击画布中的节点查看内部矩阵与参数；点击连线标签查看/删除连线。拖动端口圆点可创建新连接。</div>
+    </div>
+    <div class="stat-grid">
+      <div class="stat-box"><div class="stat-val">${fmtParams(s?.total_params)}</div><div class="stat-label">总参数量</div></div>
+      <div class="stat-box"><div class="stat-val">${fmtParams(s?.active_params)}</div><div class="stat-label">每 token 激活(主干)</div></div>
+      <div class="stat-box"><div class="stat-val">${s?.block_count ?? 0}</div><div class="stat-label">Transformer 层数</div></div>
+      <div class="stat-box"><div class="stat-val">${s ? (an.error_count ? "有问题" : "通过") : "—"}</div><div class="stat-label">结构校验</div></div>
+    </div>
+    <div class="card">
+      <div class="card-title">快速上手</div>
+      <div style="font-size:11.5px;line-height:1.75;color:#cbd5e1">
+        <div><b style="color:#67e8f9">① 调维度</b>：左侧改全局 D 或选中某层改中间维，连线粗细实时变化。</div>
+        <div><b style="color:#67e8f9">② 换顺序</b>：节点右上角 ↑↓，或顶部「层栈排序」拖动列表。</div>
+        <div><b style="color:#a78bfa">③ 加视觉/音频</b>：左侧点 ViT 或音频塔，从右侧输出拖线到主干层左侧 <code>ctx</code> 端口。</div>
+        <div><b style="color:#4ade80">④ 接 VRM 动作</b>：添加「64D 层桥」连到任意中间层。</div>
+      </div>
+      <div class="btn-row"><button class="btn" data-act="open-help">查看完整原理指南</button></div>
+    </div>`;
+  }
+
+  function buildNodeIoHtml(n) {
+    const an = state.analysis;
+    const edges = state.graph.edges || [];
+    let html = `<div class="muted-small" style="margin-bottom:4px">输入连接</div>`;
+    const ins = (getSpec(n.type).inputs || []);
+    for (const p of ins) {
+      const linked = edges.filter((e) => e.target === n.id && e.targetPort === p.id);
+      if (!linked.length) {
+        html += `<div class="kv-row"><span class="k">${esc(p.label)}</span><span class="v" style="color:#64748b">${p.required ? "未连接" : "自动/空"}</span></div>`;
+      } else {
+        for (const e of linked) {
+          const info = an?.edges?.[e.id];
+          html += `<div class="kv-row"><span class="k">${esc(p.id)} ← ${esc(getNode(e.source)?.name || e.source).slice(0, 10)}</span><span class="v" style="font-size:10px">${esc(info?.shape || "")} <button class="link-btn" data-del-edge="${e.id}" style="color:#f87171">断</button></span></div>`;
+        }
+      }
+    }
+    const outs = (getSpec(n.type).outputs || []);
+    if (outs.length) html += `<div class="muted-small" style="margin:7px 0 4px">输出分发</div>`;
+    for (const p of outs) {
+      const linked = edges.filter((e) => e.source === n.id && e.sourcePort === p.id);
+      if (!linked.length) {
+        html += `<div class="kv-row"><span class="k">${esc(p.label)}</span><span class="v" style="color:#64748b">未分发</span></div>`;
+      } else {
+        for (const e of linked) {
+          html += `<div class="kv-row"><span class="k">${esc(p.id)} → ${esc(getNode(e.target)?.name || e.target).slice(0, 10)}.${esc(e.targetPort)}</span><span class="v" style="font-size:10px"><button class="link-btn" data-del-edge="${e.id}" style="color:#f87171">断开</button></span></div>`;
+        }
+      }
+    }
+    return html;
+  }
+
+  function compactMainChainPositions() {
+    const an = state.analysis;
+    if (!an) return;
+    const blocks = an.block_order.map(getNode).filter(Boolean);
+    const mainX = blocks.length ? blocks.map((b) => b.x).sort((a, b) => a - b)[Math.floor(blocks.length / 2)] : 620;
+    const mainTypes = new Set(['embed_tokens', 'transformer_block', 'rms_norm', 'lm_head', 'token_concat_inject', 'cross_attn_adapter', 'linear_proj']);
+    const seq = state.graph.nodes.filter((n) => mainTypes.has(n.type) && Math.abs(n.x - mainX) < 45).sort((a, b) => a.y - b.y);
+    let cursorY = seq.length ? seq[0].y : 20;
+    for (const item of seq) {
+      const card = state.nodeEls.get(item.id);
+      item.y = cursorY;
+      if (card) card.style.top = item.y + "px";
+      const h = card?.offsetHeight || 140;
+      cursorY += h + 28;
+    }
+    measurePorts();
+    updateAllEdgeGeometry();
+    saveLocal();
+  }
+
+  function toggleMoeNode(nid, forceOpen) {
+    const n = getNode(nid);
+    if (!n) return;
+    const card0 = state.nodeEls.get(nid);
+    const oldH = card0?.offsetHeight || n._h || 150;
+    const oldY = n.y;
+    const open = forceOpen !== undefined ? forceOpen : !state.moeExpanded.has(nid);
+    if (open) state.moeExpanded.add(nid);
+    else state.moeExpanded.delete(nid);
+    renderNodes();
+    renderEdges();
+    const newH = getNode(nid)?._h || 150;
+    const delta = newH - oldH;
+    if (Math.abs(delta) > 2) {
+      for (const m of state.graph.nodes) {
+        if (m.id === nid) continue;
+        if (m.y > oldY + oldH - 20 && Math.abs(m.x - n.x) < 260) {
+          m.y += delta;
+          const el = state.nodeEls.get(m.id);
+          if (el) el.style.top = m.y + "px";
+        }
+      }
+      measurePorts();
+      updateAllEdgeGeometry();
+    }
+    saveLocal();
+    const btnAll = $("btn-toggle-all-moe");
+    if (btnAll) btnAll.textContent = state.moeExpanded.size > 0 ? "收起全部 MoE 专家" : "展开全部 MoE 专家";
+  }
+
+  function toggleAllMoe() {
+    const moeBlocks = state.graph.nodes.filter((n) => n.type === "transformer_block" && (n.params?.ffn_type || "moe") !== "dense");
+    const allOpen = moeBlocks.length > 0 && moeBlocks.every((n) => state.moeExpanded.has(n.id));
+    state.moeExpanded.clear();
+    if (!allOpen) for (const n of moeBlocks) state.moeExpanded.add(n.id);
+    renderNodes();
+    renderEdges();
+    compactMainChainPositions();
+    $("btn-toggle-all-moe").textContent = !allOpen ? "收起全部 MoE 专家" : "展开全部 MoE 专家";
+    toast(!allOpen ? `已展开全部 ${moeBlocks.length} 个 MoE 层的专家矩阵` : "已收起全部 MoE 专家");
+  }
+
+  async function runMoeDemo(nid, mode) {
+    const n = getNode(nid);
+    if (!n) return;
+    state.moeCkptPath = ($("moe-ckpt-path")?.value || state.moeCkptPath || state.knownPaths.v5_sft || "").trim();
+    state.moeTokensStr = ($("moe-tokens-input")?.value ?? state.moeTokensStr ?? "").trim();
+    let tokens = [];
+    if (state.moeTokensStr) {
+      tokens = state.moeTokensStr.split(/[,\s]+/).map((x) => Number(x)).filter((x) => Number.isFinite(x)).map((x) => Math.floor(x)).slice(0, 64);
+    }
+    const useReal = mode === "real";
+    const r = await fetch("/api/moe_router_demo", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        graph: state.graph, node_id: nid,
+        checkpoint: useReal ? state.moeCkptPath : "",
+        tokens: tokens.length ? tokens : null,
+      }),
+    }).then((x) => x.json()).catch((e) => ({ error: "请求失败: " + e.message }));
+    if (r.error || !r.ok) { toast(r.error || "路由演示失败", "error"); return; }
+    state.moeDemo[nid] = r;
+    // 自动确保画布该层展开以展示专家负载
+    if (!state.moeExpanded.has(nid)) {
+      toggleMoeNode(nid, true);
+    } else {
+      renderNodes(); renderEdges();
+    }
+    renderInspectorProps();
+    toast(useReal ? `已用源权重第 ${r.layer_index} 层完成真实路由实测` : "已生成模拟专家分配", "success");
+  }
+
+  function renderBlockMatrixSvg(n, anNode) {
+    const g = state.graph.globals;
+    const p = n.params || {};
+    const D = Number(anNode?.outputs?.out?.dim || effParam(n, "hidden_size", g.hidden_size));
+    const H = Number(effParam(n, "num_attention_heads", 16));
+    const KVH = Number(effParam(n, "num_key_value_heads", 8));
+    const HD = Number(effParam(n, "head_dim", 96));
+    const qDim = H * HD, kvDim = KVH * HD;
+    const ft = p.ffn_type || "moe";
+    const inter = Number(effParam(n, "intermediate_size", g.intermediate_size));
+    const moeInter = Number(effParam(n, "moe_intermediate_size", g.moe_intermediate_size));
+    const E = Number(effParam(n, "num_experts", g.num_experts));
+    const K = Number(effParam(n, "num_experts_per_tok", g.num_experts_per_tok));
+    const NS = Number(effParam(n, "n_shared_experts", g.n_shared_experts));
+    const SI = Number(effParam(n, "shared_expert_intermediate_size", g.shared_expert_intermediate_size || moeInter) || moeInter);
+    const clamp = p.swiglu_clamp === null || p.swiglu_clamp === undefined ? g.swiglu_clamp : p.swiglu_clamp;
+    const ctxEdge = (state.graph.edges || []).find((e) => e.target === n.id && e.targetPort === "ctx");
+    const ctxDim = ctxEdge ? (state.analysis?.edges?.[ctxEdge.id]?.dim || "?") : null;
+
+    let parts = [];
+    let y = 14;
+    const text = (x, yy, str, color = "#cbd5e1", size = 10, weight = "normal") =>
+      `<text x="${x}" y="${yy}" fill="${color}" font-size="${size}" font-weight="${weight}" font-family="Segoe UI, Microsoft YaHei, sans-serif">${esc(str)}</text>`;
+    const bar = (label, val, maxV, dimLabel, color) => {
+      const w = Math.max(3, Math.min(150, (val / Math.max(1, maxV)) * 150));
+      parts.push(text(4, y + 9, label, "#cbd5e1", 10));
+      parts.push(`<rect x="58" y="${y}" width="152" height="12" rx="3" fill="rgba(148,163,184,0.12)"/>`);
+      parts.push(`<rect x="58" y="${y}" width="${w.toFixed(1)}" height="12" rx="3" fill="${color}" opacity="0.9"/>`);
+      parts.push(text(214, y + 9.5, dimLabel, "#94a3b8", 9.5));
+      y += 18;
+    };
+
+    parts.push(text(4, y, `输入 x [B, L, ${D}] → RMSNorm`, "#67e8f9", 10, "bold")); y += 18;
+    parts.push(text(4, y, `自注意力 self_attn (GQA ${H}Q/${KVH}KV · head_dim=${HD} · ${p.rope_mode === "nope" ? "NoPE" : "RoPE"})`, "#94a3b8", 9.5)); y += 7;
+    const mxA = Math.max(D, qDim);
+    bar("Q 投影", qDim, mxA, `${D}×${qDim}`, "#38bdf8");
+    bar("K 投影", kvDim, mxA, `${D}×${kvDim}`, "#818cf8");
+    bar("V 投影", kvDim, mxA, `${D}×${kvDim}`, "#818cf8");
+    bar("O 输出", qDim, mxA, `${qDim}×${D}`, "#38bdf8");
+    y += 5;
+
+    if (ctxDim !== null) {
+      parts.push(`<rect x="2" y="${y}" width="322" height="38" rx="5" fill="rgba(167,139,250,0.1)" stroke="rgba(167,139,250,0.4)"/>`);
+      parts.push(text(8, y + 14, `外挂交叉注意力 cross_attn (已接 ctx)`, "#c4b5fd", 9.5, "bold"));
+      parts.push(text(8, y + 29, `Q=${D} 关注 K/V ctx dim=${ctxDim} · 门控 tanh(gate)`, "#e9d5ff", 9));
+      y += 46;
+    }
+
+    if (ft === "dense") {
+      parts.push(text(4, y, `FFN 稠密 SwiGLU${clamp ? " (含 Clamp 截断)" : ""} · 中间维 ${inter}`, "#94a3b8", 9.5)); y += 7;
+      bar("gate_proj", inter, Math.max(inter, D), `${D}×${inter}`, "#22d3ee");
+      bar("up_proj", inter, Math.max(inter, D), `${D}×${inter}`, "#22d3ee");
+      bar("down_proj", inter, Math.max(inter, D), `${inter}×${D}`, "#14b8a6");
+      y += 4;
+    } else {
+      parts.push(text(4, y, `FFN ${ft === "hash_moe" ? "Hash-MoE" : "MoE"} · 专家中间维 I=${moeInter}`, "#94a3b8", 9.5)); y += 8;
+      parts.push(`<rect x="2" y="${y}" width="322" height="24" rx="5" fill="rgba(167,139,250,0.12)" stroke="rgba(167,139,250,0.38)"/>`);
+      parts.push(text(8, y + 15.5, ft === "hash_moe" ? `Hash 确定性路由: expert = token_id % ${E} (0 路由参数)` : `路由门控 gate: Linear(${D} → ${E}) · Sqrt(Softplus)`, "#c4b5fd", 9.5));
+      y += 31;
+
+      // 专家卡片网格：E≤12 用 2 列大卡片展示完整矩阵形状，更多专家用 4 列紧凑卡
+      const detailed = E <= 12;
+      const cols = detailed ? 2 : 4, cw = detailed ? 157 : 78, ch = detailed ? 68 : 54, gap = 4;
+      const drawExperts = [];
+      for (let i = 0; i < Math.min(E, 64); i++) drawExperts.push(i);
+      const demoRes = state.moeDemo[n.id];
+      drawExperts.forEach((i) => {
+        const col = i % cols, row = Math.floor(i / cols);
+        const x0 = 2 + col * (cw + gap + 4);
+        const yy = y + row * (ch + 5);
+        const ec = EXPERT_COLORS[i % EXPERT_COLORS.length];
+        const ed = demoRes?.experts?.find((x) => x.id === i);
+        const cnt = ed ? ed.count : null;
+        const lit = cnt !== null ? cnt > 0 : (i < Math.min(K, E));
+        parts.push(`<rect x="${x0}" y="${yy}" width="${cw}" height="${ch}" rx="5" fill="${lit ? "rgba(34,211,238,0.09)" : "rgba(30,41,59,0.65)"}" stroke="${ec}" stroke-opacity="${lit ? 0.85 : 0.4}"/>`);
+        parts.push(text(x0 + 5, yy + 12, `专家 #${i}`, ec, 9.5, "bold"));
+        if (cnt !== null) {
+          parts.push(text(x0 + cw - 52, yy + 12, `×${cnt} tok`, "#67e8f9", 8.5));
+        }
+        if (detailed) {
+          const bw = Math.max(8, Math.min(44, 12 + 32 * (moeInter / Math.max(moeInter, D))));
+          parts.push(text(x0 + 5, yy + 25, "gate", "#94a3b8", 8));
+          parts.push(`<rect x="${x0 + 28}" y="${yy + 19}" width="${bw.toFixed(1)}" height="7" rx="2" fill="${ec}"/>`);
+          parts.push(text(x0 + 80, yy + 25.5, `${D}×${moeInter}`, "#94a3b8", 8));
+          parts.push(text(x0 + 5, yy + 37, "up", "#94a3b8", 8));
+          parts.push(`<rect x="${x0 + 28}" y="${yy + 31}" width="${bw.toFixed(1)}" height="7" rx="2" fill="${ec}" opacity="0.8"/>`);
+          parts.push(text(x0 + 80, yy + 37.5, `${D}×${moeInter}`, "#94a3b8", 8));
+          parts.push(text(x0 + 5, yy + 49, "down", "#94a3b8", 8));
+          parts.push(`<rect x="${x0 + 28}" y="${yy + 43}" width="${bw.toFixed(1)}" height="7" rx="2" fill="#14b8a6"/>`);
+          parts.push(text(x0 + 80, yy + 49.5, `${moeInter}×${D}`, "#94a3b8", 8));
+          if (cnt !== null) {
+            const maxC = Math.max(1, ...demoRes.experts.map((z) => z.count || 0));
+            parts.push(`<rect x="${x0 + 6}" y="${yy + 57}" width="${((cw - 12) * cnt / maxC).toFixed(1)}" height="4" rx="2" fill="${ec}"/>`);
+          } else {
+            parts.push(text(x0 + 6, yy + 62, `单专家参数 ${fmtParams(3 * D * moeInter)}`, "#64748b", 8));
+          }
+        } else {
+          const bw = Math.min(66, 12 + 54 * (moeInter / Math.max(moeInter, D)));
+          [0, 1, 2].forEach((k) => {
+            parts.push(`<rect x="${x0 + 6}" y="${yy + 17 + k * 10}" width="${bw.toFixed(1)}" height="5" rx="2" fill="${k === 2 ? "#14b8a6" : ec}" opacity="${lit ? 0.95 : 0.55}"/>`);
+          });
+        }
+      });
+      const rowsUsed = Math.ceil(drawExperts.length / cols);
+      y += rowsUsed * (ch + 5) + 2;
+      if (E > 64) { parts.push(text(4, y, `… 其余 ${E - 64} 个专家省略绘制`, "#94a3b8", 9)); y += 14; }
+      parts.push(text(4, y, ft === "hash_moe" ? `哈希路由：token_id % ${E}，每 token 固定 1 个专家` : `G/U/D 三条分别对应 gate_proj / up_proj / down_proj，颜色区分不同专家`, "#94a3b8", 8.8)); y += 12;
+
+      if (NS > 0) {
+        y += 6;
+        parts.push(`<rect x="2" y="${y}" width="322" height="${NS > 2 ? 68 : 48}" rx="6" fill="rgba(52,211,153,0.1)" stroke="rgba(52,211,153,0.4)"/>`);
+        parts.push(text(8, y + 15, `共享专家 shared_experts × ${NS}（始终激活，不等路由）`, "#6ee7b7", 9.5, "bold"));
+        parts.push(text(8, y + 31, `每个共享专家 SwiGLU: ${D} ↔ ${SI}`, "#a7f3d0", 9.5));
+        if (NS <= 2) {
+          parts.push(text(8, y + 44, `对应权重 mlp.shared_experts.0..${NS - 1}`, "#94a3b8", 8.5));
+          y += 54;
+        } else {
+          y += 74;
+        }
+      } else {
+        parts.push(text(4, y + 8, "共享专家数 = 0", "#64748b", 9)); y += 18;
+      }
+    }
+    parts.push(text(4, y + 8, `本层参数 ${fmtParams(anNode?.params_total || 0)} · 激活 ${fmtParams(anNode?.active_params || 0)}`, "#67e8f9", 9.5, "bold"));
+    const Hsvg = y + 18;
+    return `<svg viewBox="0 0 330 ${Hsvg}" style="width:100%;height:auto;display:block;background:#0c1426;border-radius:7px;border:1px solid rgba(148,163,184,0.12)">${parts.join("")}</svg>`;
+  }
+
+  function renderCheckTab() {
+    const box = $("rtab-check");
+    const an = state.analysis;
+    if (!an) { box.innerHTML = "计算中..."; return; }
+    const s = an.stats, v = s.vram;
+    const pct = Math.min(100, v.ratio * 100);
+    const cls = v.ratio > 1 ? "over" : v.ratio > 0.85 ? "warn" : "";
+    const issuesHtml = an.issues.length
+      ? an.issues.map((i) => `<div class="issue-item ${i.level}" data-focus-node="${i.node_id || ""}">${i.level === "error" ? "✕ 错误：" : "⚠ 提醒："}${esc(i.message)}</div>`).join("")
+      : `<div class="issue-item" style="background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.3);color:#a7f3d0;cursor:default">✓ 所有连接、维度与参数约束校验通过</div>`;
+
+    box.innerHTML = `
+      <div class="card"><div class="card-title">图结构与维度检查</div>${issuesHtml}</div>
+      <div class="stat-grid">
+        <div class="stat-box"><div class="stat-val">${fmtParams(s.total_params)}</div><div class="stat-label">总参数量</div></div>
+        <div class="stat-box"><div class="stat-val">${fmtParams(s.trainable_params)}</div><div class="stat-label">可训练参数 (冻结 ${fmtParams(s.frozen_params)})</div></div>
+        <div class="stat-box"><div class="stat-val">${fmtParams(s.active_params)}</div><div class="stat-label">每 token 激活 (主干+适配器)</div></div>
+        <div class="stat-box"><div class="stat-val">${s.weight_bf16_gb.toFixed(2)} GB</div><div class="stat-label">纯权重体积 (BF16/FP16)</div></div>
+      </div>
+      <div class="card">
+        <div class="card-title">RTX 5080 训练显存预算估算 <span class="nbadge">预算 ${v.budget_gb} GB</span></div>
+        <div class="progress-track"><div class="progress-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
+        <div class="kv-row"><span class="k">估算总显存</span><span class="v" style="color:${v.ratio > 1 ? "#fca5a5" : v.ratio > 0.85 ? "#fcd34d" : "#6ee7b7"}">${v.total_gb.toFixed(2)} GB (${(v.ratio * 100).toFixed(0)}%)</span></div>
+        <div class="kv-row"><span class="k">权重 (BF16)</span><span class="v">${v.weight_bf16_gb.toFixed(2)} GB</span></div>
+        <div class="kv-row"><span class="k">可训练参数梯度</span><span class="v">${v.grad_gb.toFixed(2)} GB</span></div>
+        <div class="kv-row"><span class="k">优化器状态 (占显存)</span><span class="v">${v.optimizer_gpu_gb.toFixed(2)} GB</span></div>
+        <div class="kv-row"><span class="k">激活 + 词表 logits 缓冲</span><span class="v">${v.activation_gb.toFixed(2)} GB</span></div>
+        <div class="kv-row"><span class="k">另占 CPU 内存 (优化器动量)</span><span class="v">${v.optimizer_cpu_ram_gb.toFixed(2)} GB</span></div>
+        <div class="hint-text">${esc(v.note)}</div>
+      </div>
+      <div class="card">
+        <div class="card-title">调整估算条件（同步到全局超参）</div>
+        <div class="kv-row"><span class="k">微批大小 micro_bs</span><input type="number" data-check-g="micro_batch_size" value="${state.graph.globals.micro_batch_size}" style="width:90px;padding:3px 6px" /></div>
+        <div class="kv-row"><span class="k">训练序列长度 seq_len</span><input type="number" data-check-g="seq_len" value="${state.graph.globals.seq_len}" style="width:90px;padding:3px 6px" /></div>
+        <div class="kv-row"><span class="k">GPU 显存预算 GB</span><input type="number" data-check-g="gpu_mem_gb" value="${state.graph.globals.gpu_mem_gb}" style="width:90px;padding:3px 6px" /></div>
+      </div>
+    `;
+  }
+
+  function renderVerifyTabStatic() {
+    const box = $("rtab-verify");
+    if (box.dataset.built === "1") return;
+    box.dataset.built = "1";
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-title">PyTorch 真实实例化验证</div>
+        <div class="hint-text" style="margin-top:0">两层检查：</div>
+        <div style="font-size:11px;color:#cbd5e1;line-height:1.6;margin:6px 0">
+          1. <b>meta 设备</b>实例化全尺寸模型：0 内存核对真实参数量与 canonical 权重键名；<br/>
+          2. <b>等拓扑缩尺</b>在 CPU 实例化真实模块：跑通「多模态前向 + 反向梯度」与「纯文本前向」两条路径。
+        </div>
+        <label class="field-label" style="font-size:11px;color:var(--muted)">可选：对比本地 .pth 权重的键名与形状匹配率</label>
+        <input id="ver-checkpoint" class="text-input mono" type="text" value="${esc(state.verCheckpoint)}" placeholder="留空则不对比权重文件" style="width:100%;font-size:11px" />
+        <div class="chip-row">
+          ${state.knownPaths.v5_sft ? '<button class="chip-btn" data-ver-ckpt="sft">V5 SFT</button>' : ""}
+          ${state.knownPaths.v5_pre ? '<button class="chip-btn" data-ver-ckpt="pre">V5 预训练</button>' : ""}
+          <button class="chip-btn" data-ver-ckpt="">不对比</button>
+        </div>
+        <button id="btn-run-verify" class="btn btn-accent full-width">运行 PyTorch 前向 + 反向验证</button>
+      </div>
+      <div id="verify-result-box"></div>
+    `;
+    renderVerifyResult();
+  }
+
+  function renderVerifyResult() {
+    const box = $("verify-result-box");
+    if (!box) return;
+    if (state.verifyRunning) {
+      box.innerHTML = `<div class="card">正在构建模型并运行 PyTorch 前向/反向测试，请稍候…</div>`;
+      return;
+    }
+    const r = state.lastVerify;
+    if (!r) {
+      box.innerHTML = `<div class="card muted-small">尚未运行。验证不占用你的训练 GPU，CPU 上数秒即可完成。</div>`;
+      return;
+    }
+    if (!r.ok) {
+      const issues = r.issues || [];
+      box.innerHTML = `<div class="card"><span class="fail-badge">未通过</span><p style="font-size:12px;color:#fecaca">${esc(r.message || "验证失败")}</p>
+        ${issues.slice(0, 8).map((i) => `<div class="issue-item error">${esc(i.message)}</div>`).join("")}</div>`;
+      return;
+    }
+    const fm = r.full_model || {}, sm = r.scaled_smoke || {}, wp = r.weight_preview;
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-title">验证结果 <span class="pass-badge">全部通过</span></div>
+        <div class="kv-row"><span class="k">耗时</span><span class="v">${r.elapsed_sec}s</span></div>
+        <div class="kv-row"><span class="k">meta 全尺寸参数核对</span><span class="v">${fm.param_count_meta?.toLocaleString() || "—"} ${fm.param_estimate_matches_meta ? "✓" : "(差异)"}</span></div>
+        <div class="kv-row"><span class="k">canonical 权重键数</span><span class="v">${fm.canonical_key_count}</span></div>
+        <div class="kv-row"><span class="k">logits 输出形状</span><span class="v">${JSON.stringify(sm.logits_shape)}</span></div>
+        <div class="kv-row"><span class="k">文本长度自动对齐</span><span class="v">${sm.logits_shape && sm.logits_shape[1] === sm.expected_text_seq ? `✓ 序列裁回 ${sm.logits_shape[1]} tokens` : "见输出"}</span></div>
+        <div class="kv-row"><span class="k">主 CE Loss</span><span class="v">${sm.ce_loss != null ? Number(sm.ce_loss).toFixed(4) : "无 lm_head"}</span></div>
+        <div class="kv-row"><span class="k">MoE 辅助 Loss</span><span class="v">${sm.aux_loss != null ? Number(sm.aux_loss).toFixed(5) : "0"}</span></div>
+        ${sm.mtp_loss != null ? `<div class="kv-row"><span class="k">MTP 辅助 Loss</span><span class="v">${Number(sm.mtp_loss).toFixed(4)}</span></div>` : ""}
+        <div class="kv-row"><span class="k">反向梯度参数数</span><span class="v">${sm.grad_params} (${sm.bwd_ok ? "非零有限梯度 ✓" : "—"})</span></div>
+        <div class="kv-row"><span class="k">纯文本模式前向</span><span class="v">${sm.text_only_ok ? "通过 ✓ " + JSON.stringify(sm.text_only_logits_shape) : "失败: " + esc(sm.text_only_error || "")}</span></div>
+      </div>
+      ${wp ? `<div class="card"><div class="card-title">与权重文件键名形状匹配</div>
+        <div class="kv-row"><span class="k">源权重键数</span><span class="v">${wp.source_keys ?? "—"}</span></div>
+        <div class="kv-row"><span class="k">模型 canonical 键数</span><span class="v">${wp.target_canonical_keys ?? "—"}</span></div>
+        <div class="kv-row"><span class="k">精确匹配键数</span><span class="v" style="color:#6ee7b7">${wp.exact_key_and_shape_matches ?? 0} (${((wp.match_ratio_of_model || 0) * 100).toFixed(1)}% 模型键)</span></div>
+        <div class="hint-text">${wp.error ? "读取错误: " + esc(wp.error) : "提示：未匹配的新增外挂层参数会保持随机初始化，继承权重时可安全合并。"}</div>
+      </div>` : ""}
+      <div class="card"><div class="card-title">测试口径说明</div><div class="hint-text" style="margin-top:0">${esc(sm.note || "")}</div></div>
+    `;
+  }
+
+  async function runVerify() {
+    state.verCheckpoint = ($("ver-checkpoint")?.value || "").trim();
+    state.verifyRunning = true;
+    switchRightTab("verify");
+    renderVerifyResult();
+    try {
+      const r = await fetch("/api/verify", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ graph: state.graph, checkpoint: state.verCheckpoint }),
+      }).then((res) => res.json());
+      state.lastVerify = r;
+      if (r.ok) toast(`PyTorch 验证通过（耗时 ${r.elapsed_sec}s）`, "success");
+      else toast("验证未通过，详情见右侧面板", "error");
+    } catch (e) {
+      state.lastVerify = { ok: false, message: "请求异常: " + e.message };
+      toast("验证请求失败: " + e.message, "error");
+    } finally {
+      state.verifyRunning = false;
+      renderVerifyResult();
+    }
+  }
+
+  // ==================== 权重继承与导出 Tab ====================
+  function renderExportTabStatic() {
+    const box = $("rtab-export");
+    if (box.dataset.built === "1") return;
+    box.dataset.built = "1";
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-title">从预训练权重继承生成初始模型</div>
+        <label class="field-label" style="font-size:11px;color:var(--muted)">源权重 .pth（只读，绝不覆盖）</label>
+        <input id="mig-source" class="text-input mono" style="width:100%;font-size:11px" value="${esc(state.mig.source)}" />
+        <div class="chip-row">
+          ${state.knownPaths.v5_sft ? '<button class="chip-btn" data-mig-src="v5_sft">V5 SFT</button>' : ""}
+          ${state.knownPaths.v5_pre ? '<button class="chip-btn" data-mig-src="v5_pre">V5 预训练</button>' : ""}
+        </div>
+        <div class="field-label" style="font-size:11px;color:var(--muted);margin-top:4px">层权重对应规则</div>
+        <div class="radio-row">
+          <label><input type="radio" name="mig-mode" value="origin" ${state.mig.mode === "origin" ? "checked" : ""}/><span><b>按层身份 origin_layer_id</b>（推荐：拖动重排层序后，每层仍继承自己原来的训练权重）</span></label>
+          <label><input type="radio" name="mig-mode" value="position" ${state.mig.mode === "position" ? "checked" : ""}/><span><b>按执行位置 position</b>（新第 i 层直接取源第 i 层权重）</span></label>
+        </div>
+        <label class="field-label" style="font-size:11px;color:var(--muted)">新初始权重保存路径 (.pth)</label>
+        <input id="mig-out" class="text-input mono" style="width:100%;font-size:11px" value="${esc(state.mig.out)}" />
+        <div class="chip-row"><button class="chip-btn" id="btn-mig-rename">自动换一个新文件名</button></div>
+        <label style="font-size:11px;color:#cbd5e1;display:flex;align-items:center;gap:6px;margin-top:4px">
+          <input type="checkbox" id="mig-overwrite" ${state.mig.overwrite ? "checked" : ""}/> 允许覆盖目标输出文件（源文件仍受保护绝不覆盖）
+        </label>
+        <button id="btn-run-mig" class="btn btn-accent full-width">开始继承权重并生成新 .pth</button>
+        <div id="mig-status-box"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">导出可独立运行的 PyTorch 工程</div>
+        <div class="hint-text" style="margin-top:0">包含：<code>model_custom.py</code>（纯 torch 模型定义）、<code>model_graph.json</code>、<code>migrate_weights.py</code>、<code>train_custom.py</code>（含 Muon CPU 动量实现）、说明文档。导出后自动用子进程脱离工坊环境验证模型可加载。</div>
+        <label class="field-label" style="font-size:11px;color:var(--muted);margin-top:8px">导出目录（留空自动建到 exports/ 下带时间戳新目录）</label>
+        <input id="exp-dir" class="text-input mono" style="width:100%;font-size:11px" placeholder="留空 = 自动新建目录，绝不覆盖旧导出" value="${esc(state.exp.target_dir)}" />
+        <button id="btn-run-export" class="btn btn-green full-width">导出完整工程并自动验证</button>
+        <div class="btn-row">
+          <button class="btn" id="btn-dl-json" style="font-size:11px">下载 graph.json</button>
+          <button class="btn" id="btn-dl-py" style="font-size:11px">下载 model_custom.py</button>
+          <button class="btn" id="btn-dl-design" style="font-size:11px">下载设计备份</button>
+        </div>
+        <div id="export-result-box"></div>
+      </div>
+    `;
+    renderMigStatus();
+    renderExportResult();
+  }
+
+  function renderMigStatus(job) {
+    const box = $("mig-status-box");
+    if (!box) return;
+    if (job) {
+      if (job.status === "running") {
+        box.innerHTML = `<div style="margin-top:10px">
+          <div class="kv-row"><span class="k">后台任务执行中</span><span class="v">${job.progress}%</span></div>
+          <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
+          <div class="muted-small">${esc(job.stage)}</div>
+        </div>`;
+        return;
+      }
+      if (job.status === "error") {
+        box.innerHTML = `<div class="issue-item error" style="margin-top:10px">继承失败：${esc(job.error || "")}</div>`;
+        return;
+      }
+      if (job.status === "done" && job.result) {
+        const r = job.result;
+        box.innerHTML = `<div class="card" style="margin-top:10px;margin-bottom:0;background:rgba(52,211,153,0.06);border-color:rgba(52,211,153,0.35)">
+          <div class="kv-row"><span class="k">结果</span><span class="v"><span class="pass-badge">继承完成</span></span></div>
+          <div class="kv-row"><span class="k">源权重被继承比例</span><span class="v" style="color:#6ee7b7">${(r.matched_params_in_source_ratio * 100).toFixed(2)}%</span></div>
+          <div class="kv-row"><span class="k">新模型继承参数占比</span><span class="v">${(r.matched_param_ratio * 100).toFixed(2)}%</span></div>
+          <div class="kv-row"><span class="k">匹配张量 / 新初始化张量</span><span class="v">${r.matched_tensors} / ${r.new_tensors}</span></div>
+          <div class="kv-row"><span class="k">源中未使用张量</span><span class="v">${r.skipped_source_tensors}</span></div>
+          <div class="kv-row"><span class="k">文件大小</span><span class="v">${r.output_size_gb} GB</span></div>
+          <div style="font-size:10px;color:#94a3b8;margin-top:6px">SHA-256:</div>
+          <div class="mono-box" style="font-size:9.5px">${esc(r.sha256)}</div>
+          <div style="font-size:10px;color:#94a3b8;margin-top:4px;word-break:break-all">${esc(r.output)}</div>
+          <div class="hint-text">已同时保存配套拓扑文件 <code>${esc(r.sidecar_graph || "")}</code>（下次导入此 .pth 可完整还原自定义连线）。</div>
+          ${downloadLinkHtml(r)}
+        </div>`;
+        return;
+      }
+    }
+  }
+
+  function renderExportResult() {
+    const box = $("export-result-box");
+    if (!box) return;
+    const r = state.lastExport;
+    if (!r) { box.innerHTML = ""; return; }
+    if (r.error) {
+      box.innerHTML = `<div class="issue-item error" style="margin-top:10px">${esc(r.error)}</div>`;
+      return;
+    }
+    box.innerHTML = `<div class="card" style="margin-top:10px;margin-bottom:0;background:rgba(52,211,153,0.06);border-color:rgba(52,211,153,0.3)">
+      <div class="kv-row"><span class="k">子进程独立验证</span><span class="v"><span class="${r.verify_ok ? "pass-badge" : "fail-badge"}">${r.verify_ok ? "通过 ✓" : "未通过"}</span></span></div>
+      <div style="font-size:10.5px;color:#cbd5e1;margin:6px 0;word-break:break-all">${esc(r.dir)}</div>
+      <div class="chip-row">${(r.files || []).map((f) => `<span class="nbadge">${esc(f)}</span>`).join("")}</div>
+      ${!r.verify_ok ? `<pre class="code-block">${esc(r.verify_msg || "")}</pre>` : ""}
+    </div>`;
+  }
+
+  async function runMigrate() {
+    const payload = {
+      graph: state.graph,
+      source: ($("mig-source")?.value || "").trim(),
+      out: ($("mig-out")?.value || "").trim(),
+      mode: state.mig.mode,
+      dtype: state.mig.dtype,
+      overwrite: $("mig-overwrite")?.checked || false,
+      post_check: false,
+    };
+    if (payload.source === payload.out) { toast("输出路径不能与源权重相同", "error"); return; }
+    const r = await fetch("/api/migrate_weights", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((res) => res.json());
+    if (r.error || !r.job_id) {
+      toast(r.error || "启动任务失败", "error");
+      renderMigStatus({ status: "error", error: r.error || "启动失败" });
+      return;
+    }
+    toast("已在后台开始继承全尺寸权重（约需 1~2 分钟，不占用 GPU）");
+    clearInterval(state.migPolling);
+    state.migPolling = setInterval(async () => {
+      try {
+        const job = await fetch("/api/job/" + r.job_id).then((x) => x.json());
+        renderMigStatus(job);
+        if (job.status === "done" || job.status === "error") {
+          clearInterval(state.migPolling);
+          toast(job.status === "done" ? "新初始权重已生成并写入 SHA-256" : ("权重继承失败: " + (job.error || "")), job.status === "done" ? "success" : "error");
+        }
+      } catch (e) {}
+    }, 1200);
+  }
+
+  async function runExport() {
+    const target_dir = ($("exp-dir")?.value || "").trim();
+    state.exp.target_dir = target_dir;
+    toast("正在导出工程并在子进程中验证…");
+    const r = await fetch("/api/export", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ graph: state.graph, target_dir }),
+    }).then((res) => res.json());
+    state.lastExport = r;
+    renderExportResult();
+    if (r.error) toast("导出失败: " + r.error, "error");
+    else toast(r.verify_ok ? "导出成功且子进程独立验证通过！" : "已导出，但子进程验证失败，请查看详情", r.verify_ok ? "success" : "error");
+  }
+
+  function defaultCkptOutPath() {
+    const base = (state.knownPaths.export_root || "exports").replace(/[\\/]+$/, "");
+    const slug = (state.graph.name || "custom_model").replace(/[^0-9a-zA-Z_一-龥-]+/g, "_").slice(0, 24);
+    const ts = new Date().toISOString().slice(11, 19).replace(/:/g, "");
+    return `${base}\\checkpoints\\${slug}_ckpt_${ts}.pth`;
+  }
+
+  function downloadLinkHtml(r) {
+    const root = state.knownPaths.export_root || "";
+    if (root && r.output && r.output.startsWith(root)) {
+      const url = "/api/download_export?path=" + encodeURIComponent(r.output);
+      return `<div class="btn-row" style="margin-top:8px">
+        <a class="btn btn-gold" href="${url}" style="font-size:11px">浏览器下载此 .pth</a>
+        <button class="btn" style="font-size:11px" onclick="navigator.clipboard && navigator.clipboard.writeText('${esc(r.output).replace(/\\/g, "\\\\")}').then(()=>alert('已复制路径'))">复制路径</button>
+      </div><div class="hint-text">提示：文件已经直接写入你本机上面的路径；「浏览器下载」适合另存一份或下载到别的盘符，大模型（3GB+）直接复制原路径使用更省空间。</div>`;
+    }
+    return `<div class="btn-row" style="margin-top:8px"><button class="btn" style="font-size:11px" onclick="navigator.clipboard && navigator.clipboard.writeText('${esc(r.output).replace(/\\/g, "\\\\")}').then(()=>alert('已复制路径'))">复制文件路径</button></div>`;
+  }
+
+  function openCkptModal() {
+    if (!state.ckpt.source) state.ckpt.source = state.knownPaths.v5_sft || "";
+    if (!state.ckpt.out) state.ckpt.out = defaultCkptOutPath();
+    $("ckpt-source").value = state.ckpt.source;
+    $("ckpt-out").value = state.ckpt.out;
+    $("ckpt-mode").value = state.ckpt.layerMode;
+    $("ckpt-dtype").value = state.ckpt.dtype;
+    $("ckpt-overwrite").checked = state.ckpt.overwrite;
+    document.querySelectorAll('input[name="ckpt-srcmode"]').forEach((r) => { r.checked = r.value === state.ckpt.srcMode; });
+    $("ckpt-inherit-fields").classList.toggle("hidden", state.ckpt.srcMode === "fresh");
+    renderCkptJobResult();
+    $("modal-ckpt").classList.remove("hidden");
+  }
+
+  function renderCkptJobResult(job) {
+    const box = $("ckpt-result");
+    if (!box) return;
+    if (job) {
+      if (job.status === "running") {
+        box.innerHTML = `<div style="margin-top:10px">
+          <div class="kv-row"><span class="k">正在生成权重文件</span><span class="v">${job.progress}%</span></div>
+          <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
+          <div class="muted-small">${esc(job.stage)}</div>
+        </div>`;
+        return;
+      }
+      if (job.status === "error") {
+        box.innerHTML = `<div class="issue-item error" style="margin-top:10px">${esc(job.error || "任务失败")}</div>`;
+        return;
+      }
+    }
+    if (state.lastCkptResult) {
+      const r = state.lastCkptResult;
+      box.innerHTML = `<div class="card" style="margin-top:10px;background:rgba(52,211,153,0.06);border-color:rgba(52,211,153,0.35)">
+        <div class="card-title">Checkpoint 已写出 <span class="pass-badge">完成</span></div>
+        <div class="kv-row"><span class="k">模式</span><span class="v">${r.mode === "fresh_init" ? "纯新初始化 (fresh_init)" : "继承源权重"}</span></div>
+        ${r.mode !== "fresh_init" ? `<div class="kv-row"><span class="k">源权重继承比例</span><span class="v" style="color:#6ee7b7">${(r.matched_params_in_source_ratio * 100).toFixed(2)}%</span></div>` : ""}
+        <div class="kv-row"><span class="k">文件大小</span><span class="v">${r.output_size_gb} GB</span></div>
+        <div style="font-size:10px;color:#94a3b8;margin-top:5px">SHA-256:</div>
+        <div class="mono-box" style="font-size:9px">${esc(r.sha256)}</div>
+        <div style="font-size:10px;color:#cbd5e1;margin-top:5px;word-break:break-all">${esc(r.output)}</div>
+        ${downloadLinkHtml(r)}
+      </div>`;
+    }
+  }
+
+  async function runCkptExport() {
+    const srcMode = document.querySelector('input[name="ckpt-srcmode"]:checked')?.value || "inherit";
+    const source = $("ckpt-source").value.trim();
+    const out = $("ckpt-out").value.trim();
+    state.ckpt = {
+      srcMode, source, out,
+      layerMode: $("ckpt-mode").value,
+      dtype: $("ckpt-dtype").value,
+      overwrite: $("ckpt-overwrite").checked,
+    };
+    const an = state.analysis;
+    if (an && an.error_count > 0) { toast("图中有连接/结构错误，请先修复后再导出权重", "error"); return; }
+    const r = await fetch("/api/export_checkpoint", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        graph: state.graph, source, out, mode: state.ckpt.layerMode, dtype: state.ckpt.dtype,
+        overwrite: state.ckpt.overwrite, fresh_only: srcMode === "fresh", post_check: false,
+      }),
+    }).then((res) => res.json());
+    if (r.error || !r.job_id) {
+      $("ckpt-result").innerHTML = `<div class="issue-item error" style="margin-top:10px">${esc(r.error || "启动导出失败")}</div>`;
+      return;
+    }
+    const jid = r.job_id;
+    const btn = $("btn-ckpt-run");
+    btn.disabled = true;
+    btn.textContent = "正在后台生成权重…";
+    const timer = setInterval(async () => {
+      try {
+        const job = await fetch("/api/job/" + jid).then((x) => x.json());
+        renderCkptJobResult(job);
+        if (job.status === "done" || job.status === "error") {
+          clearInterval(timer);
+          btn.disabled = false;
+          btn.textContent = "生成并写出权重 Checkpoint";
+          if (job.status === "done") {
+            state.lastCkptResult = job.result;
+            renderCkptJobResult();
+            toast("新的权重 Checkpoint 已生成，拓扑文件已一并保存", "success");
+          } else toast("权重生成失败: " + (job.error || ""), "error");
+        }
+      } catch (e) {}
+    }, 1000);
+  }
+
+  function downloadText(filename, text, mime = "application/octet-stream") {
+    const blob = new Blob([text], { type: mime });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+  }
+
+  // ==================== 权重导入模态框 ====================
+  async function runInspectCheckpoint() {
+    const path = $("import-path").value.trim();
+    const box = $("import-result");
+    box.innerHTML = `<div class="hint-text">正在 mmap 读取权重头与张量元数据…</div>`;
+    const r = await fetch("/api/inspect_checkpoint", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, build_graph: true }),
+    }).then((x) => x.json());
+    if (r.error) {
+      box.innerHTML = `<div class="issue-item error" style="margin-top:10px">${esc(r.error)}</div>`;
+      return;
+    }
+    state.importPreview = r;
+    const sg = r.suggested_graph;
+    const an = sg ? await fetch("/api/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ graph: sg }) }).then((x) => x.json()) : null;
+    box.innerHTML = `<div class="card" style="margin-top:10px">
+      <div class="kv-row"><span class="k">文件大小</span><span class="v">${r.size_gb} GB</span></div>
+      <div class="kv-row"><span class="k">张量数 / 总参数</span><span class="v">${r.num_tensors} / ${fmtParams(r.total_params)}</span></div>
+      <div class="kv-row"><span class="k">数据类型</span><span class="v">${esc(r.dtypes.join(", "))}</span></div>
+      <div class="kv-row"><span class="k">读取耗时</span><span class="v">${r.elapsed_sec}s</span></div>
+      ${r.restored_full_graph ? `<div class="issue-item" style="background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.35);color:#a7f3d0">✓ 检测到配套 .graph.json 拓扑文件：已 100% 还原自定义跨层跳连、多路并联与外挂结构（非近似推断）</div>` : ""}
+      ${sg ? `<div class="kv-row"><span class="k">识别重建</span><span class="v" style="font-size:11px">${esc(sg.name)} (${an?.block_order?.length || 0} 层)</span></div>` : `<div class="issue-item warning">未自动重建结构: ${esc(r.graph_error || "")}</div>`}
+      ${sg ? `<div class="btn-row">
+        <button class="btn btn-accent" id="btn-apply-import-graph">${r.restored_full_graph ? "完整恢复原自定义设计到画布" : "用重建结构替换画布"}</button>
+        <button class="btn" id="btn-import-as-source">仅设为继承源权重</button>
+      </div>` : `<div class="btn-row"><button class="btn" id="btn-import-as-source">仅设为继承源权重</button></div>`}
+    </div>`;
+  }
+
+  // ==================== 事件绑定 ====================
+  function bindEvents() {
+    // 顶栏
+    $("btn-load-preset").onclick = () => loadPresetById($("preset-select").value);
+    $("btn-undo").onclick = undo;
+    $("btn-help").onclick = () => $("modal-help").classList.remove("hidden");
+    $("btn-import-pth").onclick = () => {
+      $("import-path").value = state.mig.source || state.knownPaths.v5_sft || "";
+      $("modal-import").classList.remove("hidden");
+    };
+    $("btn-toggle-left").onclick = () => {
+      $("main-layout").classList.toggle("hide-left");
+      applyTransform();
+    };
+    $("btn-toggle-right").onclick = () => {
+      $("main-layout").classList.toggle("hide-right");
+      applyTransform();
+    };
+    $("btn-toggle-stack").onclick = () => {
+      state.stackOpen = !state.stackOpen;
+      $("stack-panel").classList.toggle("hidden", !state.stackOpen);
+    };
+    $("btn-auto-layout").onclick = async () => {
+      snapshot();
+      const r = await fetch("/api/auto_layout", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ graph: state.graph, cols: 1 }),
+      }).then((x) => x.json());
+      if (r.graph) { state.graph = r.graph; await refreshAll(); fitReadable(); toast("已按执行顺序整理单列布局"); }
+    };
+    $("btn-verify-top").onclick = runVerify;
+    $("btn-ckpt-top").onclick = openCkptModal;
+    const btnAllMoe = $("btn-toggle-all-moe");
+    if (btnAllMoe) btnAllMoe.onclick = toggleAllMoe;
+    $("ckpt-quick-sft").onclick = () => { $("ckpt-source").value = state.knownPaths.v5_sft || ""; state.ckpt.source = $("ckpt-source").value; };
+    $("ckpt-quick-pre").onclick = () => { $("ckpt-source").value = state.knownPaths.v5_pre || ""; state.ckpt.source = $("ckpt-source").value; };
+    $("btn-ckpt-rename").onclick = () => { $("ckpt-out").value = defaultCkptOutPath(); };
+    const fmtBtn = $("btn-ckpt-toggle-fmt");
+    if (fmtBtn) fmtBtn.onclick = () => {
+      const el = $("ckpt-out");
+      el.value = el.value.toLowerCase().endsWith(".safetensors") ? el.value.replace(/\.safetensors$/i, ".pth") : el.value.replace(/\.pth$/i, "") + ".safetensors";
+    };
+    $("btn-ckpt-run").onclick = runCkptExport;
+    document.querySelectorAll('input[name="ckpt-srcmode"]').forEach((r) => {
+      r.onchange = () => {
+        state.ckpt.srcMode = document.querySelector('input[name="ckpt-srcmode"]:checked').value;
+        $("ckpt-inherit-fields").classList.toggle("hidden", state.ckpt.srcMode === "fresh");
+      };
+    });
+    $("ckpt-result").addEventListener("click", (e) => {
+      const cp = e.target.closest("[data-copy-text]");
+      if (cp) {
+        const txt = cp.dataset.copyText;
+        if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(() => toast("已复制到剪贴板", "success")).catch(() => toast(txt));
+        else toast(txt);
+      }
+    });
+    $("btn-export-top").onclick = () => { switchRightTab("export"); renderExportTabStatic(); };
+    $("vram-pill").onclick = () => switchRightTab("check");
+
+    document.querySelectorAll("[data-close-modal]").forEach((b) => {
+      b.onclick = () => $(b.dataset.closeModal).classList.add("hidden");
+    });
+    document.querySelectorAll(".modal-mask").forEach((m) => {
+      m.addEventListener("pointerdown", (e) => { if (e.target === m) m.classList.add("hidden"); });
+    });
+
+    // 右侧 Tab 切换
+    document.querySelectorAll(".rtab").forEach((b) => {
+      b.onclick = () => switchRightTab(b.dataset.rtab);
+    });
+
+    // 全局表单事件（委托）
+    $("global-form").addEventListener("change", (e) => {
+      const el = e.target;
+      const k = el.dataset.gkey, ck = el.dataset.gcheck;
+      if (k) {
+        snapshot();
+        const v = el.type === "number" ? Number(el.value) : el.value;
+        state.graph.globals[k] = v;
+        refreshLight();
+      } else if (ck) {
+        state.graph.globals[ck] = el.checked;
+        runAnalyze().then(() => { renderVramPill(); renderCheckTab(); });
+      }
+    });
+    $("btn-sync-globals").onclick = () => {
+      snapshot();
+      const g = state.graph.globals;
+      for (const n of state.graph.nodes) {
+        if (n.type !== "transformer_block") continue;
+        n.params.hidden_size = g.hidden_size;
+        n.params.num_attention_heads = g.num_attention_heads;
+        n.params.num_key_value_heads = g.num_key_value_heads;
+        n.params.head_dim = g.head_dim;
+        if (n.params.ffn_type === "dense") n.params.intermediate_size = g.intermediate_size;
+        else {
+          n.params.num_experts = g.num_experts;
+          n.params.num_experts_per_tok = g.num_experts_per_tok;
+          n.params.moe_intermediate_size = g.moe_intermediate_size;
+          n.params.n_shared_experts = g.n_shared_experts;
+          n.params.shared_expert_intermediate_size = g.shared_expert_intermediate_size;
+        }
+      }
+      refreshLight();
+      toast("已将全局维度与专家配置同步写入所有主干层");
+    };
+
+    // 组件库：点击添加 & HTML5 拖入画布
+    $("palette").addEventListener("click", (e) => {
+      const item = e.target.closest("[data-palette-type]");
+      if (!item) return;
+      const w = screenToWorld(viewport.getBoundingClientRect().left + viewport.clientWidth / 2, viewport.getBoundingClientRect().top + viewport.clientHeight / 2);
+      addNodeOfType(item.dataset.paletteType, w.x - NODE_W / 2 + (Math.random() * 40 - 20), w.y - 50 + (Math.random() * 40 - 20));
+    });
+    $("palette").addEventListener("dragstart", (e) => {
+      const item = e.target.closest("[data-palette-type]");
+      if (!item) return;
+      e.dataTransfer.setData("text/plain", item.dataset.paletteType);
+      e.dataTransfer.effectAllowed = "copy";
+    });
+    viewport.addEventListener("dragover", (e) => {
+      if (e.dataTransfer.types.includes("text/plain") && !e.target.closest(".stack-panel")) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }
+    });
+    viewport.addEventListener("drop", (e) => {
+      if (e.target.closest(".stack-panel")) return;
+      const type = e.dataTransfer.getData("text/plain");
+      if (type && state.specs[type]) {
+        e.preventDefault();
+        const w = screenToWorld(e.clientX, e.clientY);
+        addNodeOfType(type, w.x - NODE_W / 2, w.y - 30);
+      }
+    });
+
+    // 画布工具条
+    $("btn-zoom-in").onclick = () => zoomAtCenter(1.18);
+    $("btn-zoom-out").onclick = () => zoomAtCenter(1 / 1.18);
+    $("btn-zoom-reset").onclick = () => { state.zoom = 1; fitReadable(); };
+    $("btn-fit").onclick = fitView;
+    $("chk-edge-labels").onchange = (e) => { state.showEdgeLabels = e.target.checked; renderEdges(); };
+
+    // 层栈面板
+    $("btn-close-stack").onclick = () => { state.stackOpen = false; $("stack-panel").classList.add("hidden"); };
+    $("btn-wire-chain").onclick = wireSequentialChain;
+    $("btn-relayout-stack").onclick = () => {
+      snapshot();
+      const ids = state.analysis.block_order.slice();
+      reorderBlocksTo(ids, true);
+      refreshLight();
+      toast("已按当前执行顺序对齐主干竖列");
+    };
+    let stackDragId = null;
+    $("stack-list").addEventListener("dragstart", (e) => {
+      const row = e.target.closest("[data-stack-id]");
+      if (!row) return;
+      stackDragId = row.dataset.stackId;
+      row.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/x-stack-id", stackDragId);
+    });
+    $("stack-list").addEventListener("dragend", (e) => {
+      document.querySelectorAll(".stack-row").forEach((r) => r.classList.remove("dragging", "drag-over"));
+    });
+    $("stack-list").addEventListener("dragover", (e) => {
+      const row = e.target.closest("[data-stack-id]");
+      if (!row || !stackDragId) return;
+      e.preventDefault();
+      document.querySelectorAll(".stack-row").forEach((r) => { if (r !== row) r.classList.remove("drag-over"); });
+      row.classList.add("drag-over");
+    });
+    $("stack-list").addEventListener("drop", (e) => {
+      const row = e.target.closest("[data-stack-id]");
+      if (!row || !stackDragId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const targetId = row.dataset.stackId;
+      if (targetId !== stackDragId) {
+        snapshot();
+        const order = state.analysis.block_order.slice();
+        const fromIdx = order.indexOf(stackDragId);
+        const toIdx = order.indexOf(targetId);
+        if (fromIdx >= 0 && toIdx >= 0) {
+          order.splice(fromIdx, 1);
+          order.splice(toIdx, 0, stackDragId);
+          reorderBlocksTo(order, true);
+          refreshLight();
+          toast(`已把该层从 #${fromIdx + 1} 拖动到 #${toIdx + 1} 执行位置`, "success");
+        }
+      }
+      stackDragId = null;
+      document.querySelectorAll(".stack-row").forEach((r) => r.classList.remove("dragging", "drag-over"));
+    });
+    $("stack-list").addEventListener("click", (e) => {
+      const sel = e.target.closest("[data-select-node]");
+      if (sel) {
+        state.selectedNodeId = sel.dataset.selectNode;
+        state.selectedEdgeId = null;
+        renderNodes(); renderEdges();
+        renderInspectorProps();
+        switchRightTab("props");
+      }
+    });
+    $("stack-list").addEventListener("change", (e) => {
+      const nid = e.target.dataset.stackFfn;
+      if (!nid) return;
+      snapshot();
+      const n = getNode(nid);
+      if (n) { n.params.ffn_type = e.target.value; refreshLight(); }
+    });
+
+    // 右侧面板委托事件（属性 tab）
+    $("rtab-props").addEventListener("click", (e) => {
+      const mBtn = e.target.closest("[data-moe-act]");
+      if (mBtn) { runMoeDemo(mBtn.dataset.nid, mBtn.dataset.moeAct); return; }
+      const mtBtn = e.target.closest("[data-moe-toggle-insp]");
+      if (mtBtn) { toggleMoeNode(mtBtn.dataset.moeToggleInsp); renderInspectorProps(); return; }
+      const btn = e.target.closest("[data-act]");
+      if (btn) {
+        const act = btn.dataset.act;
+        if (act === "delete-selected-edge" && state.selectedEdgeId) {
+          snapshot();
+          state.graph.edges = state.graph.edges.filter((x) => x.id !== state.selectedEdgeId);
+          state.selectedEdgeId = null;
+          refreshLight();
+        } else if (act === "clone-node" && state.selectedNodeId) cloneNode(state.selectedNodeId);
+        else if (act === "delete-node" && state.selectedNodeId) deleteNode(state.selectedNodeId);
+        else if (act === "center-node" && state.selectedNodeId) centerOnNode(state.selectedNodeId);
+        else if (act === "open-help") $("modal-help").classList.remove("hidden");
+      }
+      const delEdge = e.target.closest("[data-del-edge]");
+      if (delEdge) {
+        snapshot();
+        const eid = delEdge.dataset.delEdge;
+        state.graph.edges = state.graph.edges.filter((x) => x.id !== eid);
+        refreshLight();
+      }
+    });
+    $("rtab-props").addEventListener("input", (e) => {
+      if (e.target.id === "moe-ckpt-path") { state.moeCkptPath = e.target.value; return; }
+      if (e.target.id === "moe-tokens-input") { state.moeTokensStr = e.target.value; return; }
+      if (e.target.id === "inspector-name-input" && state.selectedNodeId) {
+        getNode(state.selectedNodeId).name = e.target.value;
+        const card = state.nodeEls.get(state.selectedNodeId);
+        const ti = card?.querySelector(".node-title");
+        if (ti) ti.value = e.target.value;
+        saveLocal();
+        clearTimeout(renderInspectorProps._stackT);
+        renderInspectorProps._stackT = setTimeout(renderStackList, 300);
+      }
+    });
+    $("rtab-props").addEventListener("focusin", (e) => {
+      if (e.target.dataset.pkey) snapshot();
+    });
+    let pInputTimer = null;
+    const commitParamInput = (e) => {
+      if (!state.selectedNodeId) return;
+      const key = e.target.dataset.pkey;
+      if (!key) return;
+      const n = getNode(state.selectedNodeId);
+      const specField = (getSpec(n.type).params || []).find((f) => f.key === key);
+      if (!specField) return;
+      let val;
+      if (specField.type === "boolean") val = e.target.checked;
+      else if (specField.type === "number") {
+        if (e.target.value === "") val = specField.nullable ? null : 0;
+        else val = Number(e.target.value);
+      } else val = e.target.value;
+      n.params[key] = val;
+      refreshLight();
+    };
+    $("rtab-props").addEventListener("change", (e) => { if (e.target.dataset.pkey) commitParamInput(e); });
+    $("rtab-props").addEventListener("input", (e) => {
+      if (e.target.dataset.pkey && e.target.type === "number") {
+        clearTimeout(pInputTimer);
+        pInputTimer = setTimeout(() => commitParamInput(e), 380);
+      }
+    });
+
+    // 检查 tab 内估算输入
+    $("rtab-check").addEventListener("change", (e) => {
+      const gk = e.target.dataset.checkG;
+      if (gk) {
+        state.graph.globals[gk] = Number(e.target.value);
+        runAnalyze().then(() => { renderVramPill(); renderCheckTab(); renderGlobalForm(); });
+      }
+    });
+    $("rtab-check").addEventListener("click", (e) => {
+      const fn = e.target.closest("[data-focus-node]");
+      if (fn && fn.dataset.focusNode) {
+        const nid = fn.dataset.focusNode;
+        state.selectedNodeId = nid;
+        state.selectedEdgeId = null;
+        switchRightTab("props");
+        renderNodes(); renderEdges(); renderInspectorProps();
+        centerOnNode(nid);
+      }
+    });
+
+    // Verify tab 事件
+    $("rtab-verify").addEventListener("click", (e) => {
+      if (e.target.id === "btn-run-verify") runVerify();
+      const chip = e.target.closest("[data-ver-ckpt]");
+      if (chip) {
+        const k = chip.dataset.verCkpt;
+        const val = k === "sft" ? (state.knownPaths.v5_sft || "") : k === "pre" ? (state.knownPaths.v5_pre || "") : "";
+        $("ver-checkpoint").value = val;
+        state.verCheckpoint = val;
+      }
+    });
+    $("rtab-verify").addEventListener("input", (e) => {
+      if (e.target.id === "ver-checkpoint") state.verCheckpoint = e.target.value;
+    });
+
+    // Export / 权重继承 tab 事件
+    $("rtab-export").addEventListener("click", (e) => {
+      const srcChip = e.target.closest("[data-mig-src]");
+      if (srcChip) {
+        const p = srcChip.dataset.migSrc === "v5_pre" ? state.knownPaths.v5_pre : state.knownPaths.v5_sft;
+        $("mig-source").value = p || ""; state.mig.source = p || "";
+      }
+      if (e.target.id === "btn-mig-rename") {
+        state.mig.out = defaultMigOutPath();
+        $("mig-out").value = state.mig.out;
+      }
+      if (e.target.id === "btn-run-mig") runMigrate();
+      if (e.target.id === "btn-run-export") runExport();
+      if (e.target.id === "btn-dl-json") downloadText("model_graph.json", JSON.stringify(state.graph, null, 2), "application/json");
+      if (e.target.id === "btn-dl-design") downloadText(`${(state.graph.name || "design").slice(0, 20)}_design.json`, JSON.stringify(state.graph, null, 2), "application/json");
+      if (e.target.id === "btn-dl-py") {
+        fetch("/api/model_py_preview", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ graph: state.graph }),
+        }).then((r) => r.json()).then((r) => {
+          if (r.source) { downloadText("model_custom.py", r.source, "text/x-python"); toast("已开始下载 model_custom.py", "success"); }
+        });
+      }
+    });
+    $("rtab-export").addEventListener("change", (e) => {
+      if (e.target.name === "mig-mode") state.mig.mode = e.target.value;
+      if (e.target.id === "mig-overwrite") state.mig.overwrite = e.target.checked;
+    });
+    $("rtab-export").addEventListener("input", (e) => {
+      if (e.target.id === "mig-source") state.mig.source = e.target.value;
+      if (e.target.id === "mig-out") state.mig.out = e.target.value;
+      if (e.target.id === "exp-dir") state.exp.target_dir = e.target.value;
+    });
+
+    // 导入模态框按钮
+    $("import-quick-sft").onclick = () => { $("import-path").value = state.knownPaths.v5_sft || ""; };
+    $("import-quick-pre").onclick = () => { $("import-path").value = state.knownPaths.v5_pre || ""; };
+    $("import-quick-out").onclick = () => {
+      const base = (state.knownPaths.export_root || "").replace(/[\\/]+$/, "");
+      $("import-path").value = base ? base + "\\checkpoints\\" : "";
+      toast("请输入导出目录中具体 .pth 或 .safetensors 文件的完整路径");
+    };
+    $("btn-parse-cfg").onclick = async () => {
+      const txt = $("cfg-json-input").value.trim();
+      if (!txt) { toast("请先粘贴 config.json 内容", "error"); return; }
+      const r = await fetch("/api/config_to_graph", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config: txt }),
+      }).then((x) => x.json());
+      if (r.error || !r.graph) { toast(r.error || "config 解析失败", "error"); return; }
+      snapshot();
+      state.graph = r.graph;
+      state.selectedNodeId = null; state.selectedEdgeId = null;
+      $("modal-import").classList.add("hidden");
+      renderGlobalForm();
+      await refreshAll(true);
+      fitReadable();
+      toast("已从 config.json 生成图结构（可用 Ctrl+Z 撤销）", "success");
+    };
+    $("import-run").onclick = runInspectCheckpoint;
+    $("import-result").addEventListener("click", (e) => {
+      if (e.target.id === "btn-apply-import-graph" && state.importPreview?.suggested_graph) {
+        snapshot();
+        state.graph = state.importPreview.suggested_graph;
+        state.selectedNodeId = null; state.selectedEdgeId = null;
+        $("modal-import").classList.add("hidden");
+        renderGlobalForm();
+        refreshAll(true).then(() => fitReadable());
+        toast(state.importPreview.restored_full_graph ? "已完整恢复导出的自定义拓扑设计" : "已从权重反向重建图结构并载入画布", "success");
+      }
+      if (e.target.id === "btn-import-as-source" && state.importPreview?.path) {
+        state.mig.source = state.importPreview.path;
+        const ms = $("mig-source"); if (ms) ms.value = state.mig.source;
+        $("modal-import").classList.add("hidden");
+        switchRightTab("export");
+        toast("已将源权重路径填入权重继承面板");
+      }
+    });
+
+    bindCanvasInteractions();
+  }
+
+  function zoomAtCenter(factor) {
+    const rect = viewport.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+    zoomAtPoint(cx, cy, factor);
+  }
+
+  function zoomAtPoint(clientX, clientY, factor) {
+    const rect = viewport.getBoundingClientRect();
+    const mx = clientX - rect.left, my = clientY - rect.top;
+    const nz = Math.max(0.1, Math.min(2.5, state.zoom * factor));
+    const k = nz / state.zoom;
+    state.pan.x = mx - (mx - state.pan.x) * k;
+    state.pan.y = my - (my - state.pan.y) * k;
+    state.zoom = nz;
+    applyTransform();
+  }
+
+  function bindCanvasInteractions() {
+    // 缩放滚轮（非 passive 阻止页面滚动）
+    viewport.addEventListener("wheel", (e) => {
+      if (e.target.closest(".stack-panel")) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.09 : 1 / 1.09;
+      zoomAtPoint(e.clientX, e.clientY, factor);
+    }, { passive: false });
+
+    let dragMode = null; // 'pan' | 'node' | 'wire'
+    let dragInfo = null;
+
+    viewport.addEventListener("pointerdown", (e) => {
+      if (e.target.closest(".stack-panel") || e.target.closest(".canvas-toolbar") || e.target.closest(".zoom-bar")) return;
+
+      // 端口拖线
+      const handle = e.target.closest(".port-handle");
+      if (handle) {
+        e.preventDefault(); e.stopPropagation();
+        const nid = handle.dataset.portNode, pid = handle.dataset.portId, dir = handle.dataset.portDir;
+        dragMode = "wire";
+        dragInfo = { fromNode: nid, fromPort: pid, fromDir: dir };
+        tempWire.style.display = "";
+        return;
+      }
+
+      // 节点按钮/标题输入不触发拖拽
+      if (e.target.closest("[data-act]") || e.target.closest(".node-title") || e.target.closest("button") || e.target.closest(".moe-panel")) return;
+
+      // 节点拖动
+      const card = e.target.closest(".node-card");
+      if (card && (e.button === 0)) {
+        const nid = card.dataset.nid;
+        const n = getNode(nid);
+        if (!n) return;
+        state.selectedNodeId = nid;
+        state.selectedEdgeId = null;
+        // 更新选中高亮但不立即重建 DOM（避免打断拖拽）
+        state.nodeEls.forEach((el, id) => el.classList.toggle("selected", id === nid));
+        renderEdges();
+        renderInspectorProps();
+        switchRightTab("props");
+        dragMode = "node";
+        dragInfo = { nid, sx: e.clientX, sy: e.clientY, ox: n.x, oy: n.y, moved: false };
+        e.preventDefault();
+        return;
+      }
+
+      // 点空白处平移 & 取消选中
+      if (e.button === 0 || e.button === 1) {
+        dragMode = "pan";
+        dragInfo = { sx: e.clientX, sy: e.clientY, px: state.pan.x, py: state.pan.y, moved: false };
+        if (e.button === 0) {
+          state.selectedNodeId = null;
+          state.selectedEdgeId = null;
+          state.nodeEls.forEach((el) => el.classList.remove("selected"));
+          renderEdges();
+          renderInspectorProps();
+        }
+      }
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      if (!dragMode || !dragInfo) return;
+      if (dragMode === "pan") {
+        const dx = e.clientX - dragInfo.sx, dy = e.clientY - dragInfo.sy;
+        if (Math.abs(dx) + Math.abs(dy) > 3) dragInfo.moved = true;
+        state.pan.x = dragInfo.px + dx;
+        state.pan.y = dragInfo.py + dy;
+        applyTransform();
+      } else if (dragMode === "node") {
+        const dx = (e.clientX - dragInfo.sx) / state.zoom;
+        const dy = (e.clientY - dragInfo.sy) / state.zoom;
+        if (!dragInfo.moved && Math.hypot(dx, dy) > 2) { snapshot(); dragInfo.moved = true; }
+        if (!dragInfo.moved) return;
+        const n = getNode(dragInfo.nid);
+        const card = state.nodeEls.get(dragInfo.nid);
+        if (!n || !card) return;
+        n.x = dragInfo.ox + dx; n.y = dragInfo.oy + dy;
+        card.style.left = n.x + "px"; card.style.top = n.y + "px";
+        updateNodePortOffsetPositions(nidSafe(dragInfo.nid), dx - (dragInfo.lastDx || 0), dy - (dragInfo.lastDy || 0));
+        dragInfo.lastDx = dx; dragInfo.lastDy = dy;
+        updateAllEdgeGeometry();
+      } else if (dragMode === "wire") {
+        const w = screenToWorld(e.clientX, e.clientY);
+        const anchor = dragInfo.fromDir === "out"
+          ? getPortPos(dragInfo.fromNode, dragInfo.fromPort, "out")
+          : getPortPos(dragInfo.fromNode, dragInfo.fromPort, "in");
+        let p1, p2;
+        if (dragInfo.fromDir === "out") {
+          p1 = anchor;
+          p2 = { x: w.x, y: w.y, nx: -anchor.nx, ny: -anchor.ny };
+        } else {
+          p2 = anchor;
+          p1 = { x: w.x, y: w.y, nx: -anchor.nx, ny: -anchor.ny };
+        }
+        tempWire.setAttribute("d", bezierGeom(p1, p2).d);
+        const under = document.elementFromPoint(e.clientX, e.clientY)?.closest(".port-handle");
+        document.querySelectorAll(".port-handle.hover-target").forEach((h) => h.classList.remove("hover-target"));
+        if (under) under.classList.add("hover-target");
+      }
+    });
+
+    function nidSafe(id) { return id; }
+
+    function updateNodePortOffsetPositions(nid, dxStep, dyStep) {
+      if (Math.abs(dxStep) < 1e-9 && Math.abs(dyStep) < 1e-9) return;
+      const offs = state.portOffsets[nid];
+      if (!offs) return;
+      for (const k of Object.keys(offs)) {
+        offs[k].x += dxStep;
+        offs[k].y += dyStep;
+      }
+    }
+
+    window.addEventListener("pointerup", (e) => {
+      if (!dragMode || !dragInfo) return;
+      if (dragMode === "wire") {
+        tempWire.style.display = "none";
+        document.querySelectorAll(".port-handle.hover-target").forEach((h) => h.classList.remove("hover-target"));
+        const under = document.elementFromPoint(e.clientX, e.clientY)?.closest(".port-handle");
+        if (under) {
+          const tN = under.dataset.portNode, tP = under.dataset.portId, tDir = under.dataset.portDir;
+          if (dragInfo.fromDir === "out" && tDir === "in") connectPorts(dragInfo.fromNode, dragInfo.fromPort, tN, tP);
+          else if (dragInfo.fromDir === "in" && tDir === "out") connectPorts(tN, tP, dragInfo.fromNode, dragInfo.fromPort);
+          else toast("请从「输出端口」连到「输入端口」", "error");
+        }
+      } else if (dragMode === "node" && dragInfo.moved) {
+        saveLocal();
+        renderStackList();
+      }
+      dragMode = null;
+      dragInfo = null;
+    });
+
+    // 连线与节点内按钮点击（SVG hit 与 pill 用 click，节点 action 按钮）
+    edgesGroup.addEventListener("click", (e) => {
+      const hit = e.target.closest(".edge-hit");
+      if (!hit) return;
+      e.stopPropagation();
+      state.selectedEdgeId = hit.dataset.eid;
+      state.selectedNodeId = null;
+      renderEdges();
+      renderInspectorProps();
+      switchRightTab("props");
+    });
+    edgeLabelsLayer.addEventListener("click", (e) => {
+      const pill = e.target.closest(".edge-pill");
+      if (!pill) return;
+      e.stopPropagation();
+      state.selectedEdgeId = pill.dataset.eid;
+      state.selectedNodeId = null;
+      renderEdges();
+      renderInspectorProps();
+      switchRightTab("props");
+    });
+    nodesLayer.addEventListener("click", (e) => {
+      const mt = e.target.closest("[data-moe-toggle]");
+      if (mt) { toggleMoeNode(mt.dataset.moeToggle); return; }
+      const md = e.target.closest("[data-moe-demo]");
+      if (md) { runMoeDemo(md.dataset.nid, md.dataset.moeDemo); return; }
+      const mdet = e.target.closest("[data-moe-detail]");
+      if (mdet) {
+        state.selectedNodeId = mdet.dataset.moeDetail;
+        state.selectedEdgeId = null;
+        state.nodeEls.forEach((el, id) => el.classList.toggle("selected", id === state.selectedNodeId));
+        switchRightTab("props");
+        renderInspectorProps();
+        return;
+      }
+      const btn = e.target.closest("[data-act]");
+      if (btn) {
+        const card = btn.closest(".node-card");
+        const nid = card?.dataset.nid;
+        if (!nid) return;
+        if (btn.dataset.act === "up") moveBlockBy(nid, -1);
+        else if (btn.dataset.act === "down") moveBlockBy(nid, 1);
+        else if (btn.dataset.act === "del") deleteNode(nid);
+      }
+    });
+    nodesLayer.addEventListener("change", (e) => {
+      if (e.target.dataset.titleNode) {
+        const n = getNode(e.target.dataset.titleNode);
+        if (n) { n.name = e.target.value; renderStackList(); saveLocal(); if (state.selectedNodeId === n.id) renderInspectorProps(); }
+      }
+    });
+
+    // 键盘快捷键
+    window.addEventListener("keydown", (e) => {
+      const tag = (e.target.tagName || "").toLowerCase();
+      const inInput = tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable;
+      if (e.key === "Escape") {
+        if (!inInput) {
+          state.selectedNodeId = null; state.selectedEdgeId = null;
+          renderNodes(); renderEdges(); renderInspectorProps();
+        }
+        return;
+      }
+      if (inInput) return;
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (state.selectedNodeId) { e.preventDefault(); deleteNode(state.selectedNodeId); }
+        else if (state.selectedEdgeId) {
+          e.preventDefault();
+          snapshot();
+          state.graph.edges = state.graph.edges.filter((x) => x.id !== state.selectedEdgeId);
+          state.selectedEdgeId = null;
+          refreshLight();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault(); undo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d" && state.selectedNodeId) {
+        e.preventDefault(); cloneNode(state.selectedNodeId);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        downloadText("model_graph.json", JSON.stringify(state.graph, null, 2), "application/json");
+        toast("已导出当前图设计 JSON", "success");
+      }
+    });
+  }
+
+  init().catch((e) => {
+    console.error(e);
+    toast("初始化失败: " + e.message, "error");
+  });
+})();
