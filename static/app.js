@@ -15,6 +15,8 @@
     defaultGlobals: {},
     knownPaths: {},
     presets: [],
+    lang: (window.MTI18N ? window.MTI18N.lang : 'en'),
+    specsZh: null, specsEn: null,
     graph: null,
     analysis: null,
     selectedNodeId: null,
@@ -82,7 +84,7 @@
     const box = $("toasts");
     const el = document.createElement("div");
     el.className = "toast " + kind;
-    el.textContent = msg;
+    el.textContent = window.MTI18N ? window.MTI18N.tToast(msg) : msg;
     box.appendChild(el);
     setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .3s"; }, 3600);
     setTimeout(() => el.remove(), 4000);
@@ -125,7 +127,10 @@
   // ==================== 初始化 ====================
   async function init() {
     const meta = await fetch("/api/meta").then((r) => r.json());
-    state.specs = meta.specs;
+    state.specsZh = meta.specs;
+    state.specsEn = meta.specs_en || meta.specs;
+    state.specs = state.lang === "en" ? state.specsEn : state.specsZh;
+    if (window.MTI18N) window.MTI18N.setBodyLangClass(state.lang);
     state.defaultGlobals = meta.default_globals;
     state.knownPaths = meta.known_paths || {};
     state.presets = meta.presets || [];
@@ -134,9 +139,7 @@
     state.moeCkptPath = state.knownPaths.v5_sft || "";
     state.mig.out = defaultMigOutPath();
 
-    const sel = $("preset-select");
-    sel.innerHTML = state.presets.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
-    sel.value = "playground";
+    renderPresetSelect("playground");
 
     const qp = new URLSearchParams(location.search);
     state.readOnlyShot = qp.get("shot") === "1";
@@ -194,18 +197,24 @@
     if (qp.get("expand_only")) {
       state.moeExpanded.clear();
       for (const nid of qp.get("expand_only").split(",")) if (getNode(nid)) state.moeExpanded.add(nid);
-      renderNodes(); renderEdges(); compactMainChainPositions();
+      renderNodes(); renderEdges(); layoutClean();
     } else if (qp.get("expand_moe") === "1") {
       for (const n of state.graph.nodes) {
         if (n.type === "transformer_block" && (n.params?.ffn_type || "moe") !== "dense") state.moeExpanded.add(n.id);
       }
-      renderNodes(); renderEdges(); compactMainChainPositions();
+      renderNodes(); renderEdges(); layoutClean();
     }
     if (qp.get("hide_right") === "1") $("main-layout").classList.add("hide-right");
     if (qp.get("select")) state.selectedNodeId = qp.get("select");
     if (state.selectedNodeId) renderNodes(), renderEdges(), renderInspectorProps();
     if (qp.get("tab")) switchRightTab(qp.get("tab"));
     if (qp.get("clean") === "1") { $("main-layout").classList.add("hide-left"); }
+    if (window.MTI18N) {
+      window.MTI18N.lang = state.lang;
+      window.MTI18N.applyStatic(state.lang);
+      window.MTI18N.applyDynamic();
+    }
+    if (!state.userMovedPan) layoutClean();
     if (qp.get("focus")) {
       if (qp.get("zoom")) state.zoom = Number(qp.get("zoom")) || 0.85;
       centerOnNode(qp.get("focus"));
@@ -243,41 +252,76 @@
     if (!p) return;
     snapshot();
     state.graph = JSON.parse(JSON.stringify(p.graph));
+    renderPresetSelect(pid);
     state.selectedNodeId = null;
     state.selectedEdgeId = null;
     state.undoStack = [];
     state.moeExpanded.clear();
     state.moeDemo = {};
-    refreshAll(true).then(() => fitReadable());
+    refreshAll(true).then(() => { layoutClean(); fitReadable(); });
     toast(`已载入预设：${p.name}`, "success");
   }
 
   // ==================== 全局表单与组件库 ====================
   const GLOBAL_FIELDS = [
-    { key: "hidden_size", label: "隐藏维度 D", type: "number" },
-    { key: "vocab_size", label: "词表大小 V", type: "number" },
-    { key: "seq_len", label: "参考序列长度", type: "number" },
-    { key: "micro_batch_size", label: "微批大小 bs", type: "number" },
-    { key: "num_attention_heads", label: "Q 注意力头数", type: "number" },
-    { key: "num_key_value_heads", label: "KV 头数 (GQA)", type: "number" },
-    { key: "head_dim", label: "每头维度 head_dim", type: "number" },
-    { key: "intermediate_size", label: "Dense 中间维", type: "number" },
-    { key: "num_experts", label: "专家数 E", type: "number" },
-    { key: "num_experts_per_tok", label: "激活专家 top_k", type: "number" },
-    { key: "moe_intermediate_size", label: "专家中间维", type: "number" },
-    { key: "n_shared_experts", label: "共享专家数", type: "number" },
-    { key: "shared_expert_intermediate_size", label: "共享专家中间维", type: "number", span2: true },
-    { key: "optimizer", label: "优化器 (显存估算)", type: "select", options: [{ value: "muon", label: "Muon (推荐)" }, { value: "adamw", label: "AdamW" }], span2: true },
+    { key: "hidden_size", label: "隐藏维度 D", labelEn: "Hidden width D" },
+    { key: "vocab_size", label: "词表大小 V", labelEn: "Vocab size V" },
+    { key: "seq_len", label: "参考序列长度", labelEn: "Ref seq length" },
+    { key: "micro_batch_size", label: "微批大小 bs", labelEn: "Micro batch bs" },
+    { key: "num_attention_heads", label: "Q 注意力头数", labelEn: "Query heads Q" },
+    { key: "num_key_value_heads", label: "KV 头数 (GQA)", labelEn: "KV heads (GQA)" },
+    { key: "head_dim", label: "每头维度 head_dim", labelEn: "Head dim" },
+    { key: "intermediate_size", label: "Dense 中间维", labelEn: "Dense inner dim" },
+    { key: "num_experts", label: "专家数 E", labelEn: "Experts E" },
+    { key: "num_experts_per_tok", label: "激活专家 top_k", labelEn: "Top-k experts" },
+    { key: "moe_intermediate_size", label: "专家中间维", labelEn: "Expert inner dim" },
+    { key: "n_shared_experts", label: "共享专家数", labelEn: "Shared experts" },
+    { key: "shared_expert_intermediate_size", label: "共享专家中间维", labelEn: "Shared inner dim", span2: true },
+    { key: "optimizer", label: "优化器 (显存估算)", labelEn: "Optimizer (VRAM est.)", type: "select", options: [{ value: "muon", label: "Muon (推荐)", labelEn: "Muon (recommended)" }, { value: "adamw", label: "AdamW" }], span2: true },
   ];
+
+  function renderPresetSelect(preferred) {
+    const sel = $("preset-select");
+    if (!sel) return;
+    const prev = preferred || sel.value;
+    sel.innerHTML = state.presets.map((p) => {
+      const label = state.lang === "en" && window.MTI18N?.PRESET_EN?.[p.id] ? window.MTI18N.PRESET_EN[p.id] : p.name;
+      return `<option value="${esc(p.id)}">${esc(label)}</option>`;
+    }).join("");
+    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+
+  function applyLanguage(lang) {
+    state.lang = lang;
+    if (window.MTI18N) { window.MTI18N.lang = lang; window.MTI18N.setBodyLangClass(lang); }
+    state.specs = lang === "en" ? (state.specsEn || state.specsZh) : state.specsZh;
+    // 强制重建只构建一次的面板以刷新语言
+    for (const id of ["rtab-verify", "rtab-export"]) {
+      const el = $(id);
+      if (el) { el.dataset.built = "0"; el.innerHTML = ""; }
+    }
+    renderPresetSelect();
+    renderGlobalForm();
+    renderPalette();
+    renderNodes();
+    renderEdges();
+    renderStackList();
+    renderAllRightTabs();
+    if (window.MTI18N) {
+      window.MTI18N.applyStatic(lang);
+      window.MTI18N.applyDynamic();
+    }
+  }
 
   function renderGlobalForm() {
     const g = state.graph.globals;
     let html = "";
     for (const f of GLOBAL_FIELDS) {
       const span = f.span2 ? " span2" : "";
-      html += `<div class="g-field${span}"><label title="${esc(f.label)}">${esc(f.label)}</label>`;
+      const flabel = state.lang === "en" && f.labelEn ? f.labelEn : f.label;
+      html += `<div class="g-field${span}"><label title="${esc(flabel)}">${esc(flabel)}</label>`;
       if (f.type === "select") {
-        html += `<select data-gkey="${f.key}">` + f.options.map((o) => `<option value="${o.value}" ${g[f.key] === o.value ? "selected" : ""}>${esc(o.label)}</option>`).join("") + `</select>`;
+        html += `<select data-gkey="${f.key}">` + f.options.map((o) => `<option value="${o.value}" ${g[f.key] === o.value ? "selected" : ""}>${esc(state.lang === "en" && o.labelEn ? o.labelEn : o.label)}</option>`).join("") + `</select>`;
       } else {
         html += `<input type="number" data-gkey="${f.key}" value="${esc(g[f.key])}" step="${f.key === "micro_batch_size" ? 1 : 1}" />`;
       }
@@ -289,10 +333,11 @@
   }
 
   const PALETTE_GROUPS = [
-    { title: "主干与显式输入源", types: ["src_ids", "src_image", "src_audio", "embed_tokens", "transformer_block"] },
-    { title: "原子积木与表达式 (从零拼块)", types: ["layer_norm", "activation", "conv1d_seq", "linear_proj", "binary_op", "expr_node", "dropout"] },
-    { title: "归一化与维度", types: ["rms_norm"] },
-    { title: "连接与融合方式", types: ["cross_attn_adapter", "token_concat_inject", "merge_add", "merge_concat"] },
+    { title: "现成与中层块 (推荐直接改宽度)", types: ["transformer_block", "matrix_block", "loop_block", "embed_tokens"] },
+    { title: "扩散与条件积木", types: ["input_latent", "timestep_embed", "noise_pred_head"] },
+    { title: "显式输入源", types: ["src_ids", "src_image", "src_audio"] },
+    { title: "原子积木与表达式 (自由拼内部)", types: ["layer_norm", "activation", "conv1d_seq", "linear_proj", "binary_op", "expr_node", "dropout"] },
+    { title: "归一化与连接融合", types: ["rms_norm", "cross_attn_adapter", "token_concat_inject", "merge_add", "merge_concat"] },
     { title: "视觉 / 音频编码塔", types: ["vision_encoder", "audio_encoder"] },
     { title: "输出与外挂头", types: ["lm_head", "mtp_head", "motion_bridge"] },
   ];
@@ -310,7 +355,20 @@
         </div>`;
       }
     }
+    // 我的自定义块模板组（用户自己拼后保存的子图）
+    const tpls = loadTemplates();
+    if (tpls.length) {
+      html += `<div class="palette-group-title">我的自定义块模板 (点击插入)</div>`;
+      for (const tp of tpls) {
+        html += `<div class="palette-item" data-tpl-inst="${tp.id}" title="实例化自定义模板：${esc(tp.name)}（含 ${tp.nodes.length} 个内部节点）">
+          <span class="palette-dot" style="background:#34d399"></span>
+          <span class="palette-name">${esc(tp.name)}</span>
+          <span class="palette-add">+</span>
+        </div>`;
+      }
+    }
     $("palette").innerHTML = html;
+    if (window.MTI18N) window.MTI18N.applyDynamic();
   }
 
   // ==================== 分析刷新 ====================
@@ -473,6 +531,27 @@
       const ex = String(p.expr || "a");
       return { badges: `<span class="nbadge violet">表达式</span>`, body: `<span class="mono" style="color:#f0abfc">${esc(ex.slice(0, 34))}${ex.length > 34 ? "…" : ""}</span>`, shapeText };
     }
+    if (n.type === "matrix_block") {
+      const ex = anNode?.extra || {};
+      const mi = ex.d_mid || p.inner_dim || "?";
+      const do_ = ex.d_out || p.out_dim || anNode?.outputs?.out?.dim || "?";
+      const di = ex.d_in || do_;
+      const mx = Math.max(Number(di) || 1, Number(mi) || 1, Number(do_) || 1);
+      return {
+        badges: `<span class="nbadge cyan">${p.mode === "gated" ? "SwiGLU 矩阵块" : "矩阵块"}</span><span class="nbadge">${di}→${mi}→${do_}</span>${p.residual !== false ? '<span class="nbadge green">残差</span>' : ""}`,
+        body: `<div class="matrix-bars">${barRow("in", di, mx, "#64748b", di)}${barRow("mid", mi, mx, "#60a5fa", mi)}${barRow("out", do_, mx, "#34d399", do_)}</div>`,
+        shapeText,
+      };
+    }
+    if (n.type === "loop_block") {
+      const T = p.loop_count || 4;
+      const sh = p.share_weights !== false;
+      const inn = p.inner_graph?.nodes?.length || 0;
+      return { badges: `<span class="nbadge amber">Loop ×${T}</span>${sh ? '<span class="nbadge green">共享权重</span>' : '<span class="nbadge violet">独立权重</span>'}`, body: `内部子图节点 ${inn} 个 · 每步迭代后把输出传回下一步`, shapeText };
+    }
+    if (n.type === "input_latent") return { badges: `<span class="nbadge cyan">z_t 输入</span>`, body: `连续潜变量/噪声，通道 C=${p.latent_channels || 64}`, shapeText: `[B, L, ${p.latent_channels || 64}]` };
+    if (n.type === "timestep_embed") return { badges: `<span class="nbadge violet">时间/步条件</span>`, body: p.use_loop_step ? "编码循环步序号 step_idx" : "编码扩散步 timesteps (sinusoidal+MLP)", shapeText: `[B, 1, ${anNode?.outputs?.out?.dim || "?"}]` };
+    if (n.type === "noise_pred_head") return { badges: `<span class="nbadge" style="color:#f9a8d4">ε 预测头</span>`, body: `输出噪声通道 ${anNode?.extra?.out_channels || p.out_channels || "?"}`, shapeText };
     return { badges: `<span class="nbadge">RMSNorm</span>`, body: "RMS 归一化，不改变维度", shapeText };
   }
 
@@ -665,6 +744,7 @@
     measurePorts();
     updateSelBar();
     updateEmptyHint();
+    if (window.MTI18N) window.MTI18N.applyDynamic();
   }
 
   function measurePorts() {
@@ -822,25 +902,30 @@
     const nodes = state.graph.nodes;
     if (!nodes.length) return;
     measurePorts();
-    const emb = nodes.find((n) => n.type === "embed_tokens") || nodes[0];
-    const blocks = nodes.filter((n) => n.type === "transformer_block").sort((a, b) => a.y - b.y);
-    const cutoffY = blocks.length > 4 ? blocks[4].y + 60 : (blocks[blocks.length - 1]?.y || emb.y + 600) + 100;
-    // 选顶部前 4 层附近所有节点（包含对应高度的外挂编码器），尽量同框清晰显示
-    let cluster = nodes.filter((n) => n.y <= cutoffY && n.y >= emb.y - 20);
-    const rightSide = nodes.filter((n) => n.x > (blocks[0]?.x || 620) + 380 && n.y <= cutoffY);
-    if (viewport.clientWidth > 1000) cluster = cluster.concat(rightSide);
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const n of cluster) {
-      const w = state.nodeEls.get(n.id)?.offsetWidth || (state.moeExpanded.has(n.id) ? EXPANDED_W : NODE_W);
-      minX = Math.min(minX, n.x); minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + w); maxY = Math.max(maxY, n.y + (n._h || 135));
+    const mainSeq = mainChainSequence();
+    const seq = mainSeq.length ? mainSeq : nodes;
+    const firstN = seq.slice(0, Math.min(seq.length, 4));
+    const lastN = firstN[firstN.length - 1];
+    const cutY = (lastN.y || 0) + (state.nodeEls.get(lastN.id)?.offsetHeight || 200);
+    const minMainX = Math.min(...firstN.map((n) => n.x));
+    const maxMainX = Math.max(...firstN.map((n) => n.x + (state.nodeEls.get(n.id)?.offsetWidth || NODE_W)));
+
+    let minX = minMainX, maxX = maxMainX, minY = firstN[0].y, maxY = cutY;
+    for (const n of nodes) {
+      if (n.y >= minY - 40 && n.y <= cutY) {
+        const w = state.nodeEls.get(n.id)?.offsetWidth || NODE_W;
+        const h = state.nodeEls.get(n.id)?.offsetHeight || 150;
+        minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x + w);
+        maxY = Math.max(maxY, Math.min(cutY + 120, n.y + h));
+      }
     }
-    const bw = Math.max(300, maxX - minX), bh = Math.max(260, maxY - minY);
+    const bw = Math.max(260, maxX - minX), bh = Math.max(240, maxY - minY);
     const vw = viewport.clientWidth, vh = viewport.clientHeight;
-    const z = Math.max(0.28, Math.min(0.92, Math.min((vw - 46) / bw, (vh - 110) / bh)));
+    const topSafe = 108, bottomSafe = 70;
+    const z = Math.max(0.38, Math.min(0.9, Math.min((vw - 50) / bw, (vh - topSafe - bottomSafe) / bh)));
     state.zoom = z;
     state.pan.x = vw / 2 - (minX + bw / 2) * z;
-    state.pan.y = Math.max(48, (vh - bh * z) / 2) - minY * z + 10;
+    state.pan.y = topSafe - minY * z + 4;
     applyTransform();
   }
 
@@ -856,10 +941,10 @@
     }
     const bw = maxX - minX, bh = maxY - minY;
     const vw = viewport.clientWidth, vh = viewport.clientHeight;
-    const z = Math.max(0.1, Math.min(1.3, Math.min((vw - 70) / Math.max(1, bw), (vh - 70) / Math.max(1, bh))));
+    const z = Math.max(0.1, Math.min(1.2, Math.min((vw - 70) / Math.max(1, bw), (vh - 150) / Math.max(1, bh))));
     state.zoom = z;
     state.pan.x = vw / 2 - (minX + bw / 2) * z;
-    state.pan.y = vh / 2 - (minY + bh / 2) * z;
+    state.pan.y = 100 - minY * z + Math.max(0, (vh - 170 - bh * z) / 2);
     applyTransform();
   }
 
@@ -896,6 +981,7 @@
       </div>`;
     }).join("");
     $("stack-list").innerHTML = rows || `<div class="hint-text" style="padding:8px">当前图中没有 Transformer 主干层</div>`;
+    if (window.MTI18N) window.MTI18N.applyDynamic();
   }
 
   function uniqueEdgeId() { return uid("e"); }
@@ -967,7 +1053,7 @@
     order.splice(idx, 1);
     order.splice(ni, 0, nid);
     reorderBlocksTo(order, true);
-    refreshLight().then(() => { if (state.moeExpanded.size) compactMainChainPositions(); });
+    refreshLight().then(() => layoutClean());
     toast(`已将层移动到执行位置 #${ni + 1}（origin_layer_id 不变）`);
   }
 
@@ -1109,6 +1195,7 @@
     renderCheckTab();
     renderVerifyTabStatic();
     renderExportTabStatic();
+    if (window.MTI18N) window.MTI18N.applyDynamic();
   }
 
   function renderInspectorProps() {
@@ -1164,7 +1251,14 @@
 
     const ioHtml = buildNodeIoHtml(n);
     const isMoE = n.type === "transformer_block" && (n.params?.ffn_type || "moe") !== "dense";
-    const matrixHtml = n.type === "transformer_block" ? `<div class="card"><div class="card-title">内部矩阵与专家结构图</div>${renderBlockMatrixSvg(n, anNode)}</div>` : "";
+    const matrixHtml = n.type === "transformer_block" ? `<div class="card"><div class="card-title">内部矩阵与专家结构图</div>${renderBlockMatrixSvg(n, anNode)}</div>`
+      : n.type === "matrix_block" ? `<div class="card"><div class="card-title">矩阵权重块内部尺寸</div>${renderMatrixBlockSvg(n, anNode)}</div>`
+      : n.type === "loop_block" ? `<div class="card"><div class="card-title">循环体内部结构</div>
+          <div class="kv-row"><span class="k">内部节点 / 边</span><span class="v">${n.params.inner_graph?.nodes?.length || 0} / ${n.params.inner_graph?.edges?.length || 0}</span></div>
+          <div class="kv-row"><span class="k">每步内部参数量</span><span class="v">${fmtParams(anNode?.extra?.inner_params || 0)}</span></div>
+          <div class="hint-text">想修改循环体内部的层、宽度或连线，点击「解包编辑内部」把内部节点铺回画布，改完后再框选点「打包循环体」即可。</div>
+          <div class="btn-row"><button class="btn" data-act="unpack-loop">解包编辑内部 (Unpack)</button></div>
+        </div>` : "";
     const moeDemoHtml = isMoE ? renderMoeDemoCard(n) : "";
 
     box.innerHTML = `
@@ -1288,52 +1382,134 @@
     return html;
   }
 
-  function compactMainChainPositions() {
+  function mainChainSequence() {
+    const nodes = state.graph.nodes || [];
+    if (!nodes.length) return [];
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
     const an = state.analysis;
-    if (!an) return;
-    const blocks = an.block_order.map(getNode).filter(Boolean);
-    const mainX = blocks.length ? blocks.map((b) => b.x).sort((a, b) => a - b)[Math.floor(blocks.length / 2)] : 620;
-    const mainTypes = new Set(['embed_tokens', 'transformer_block', 'rms_norm', 'lm_head', 'token_concat_inject', 'cross_attn_adapter', 'linear_proj']);
-    const seq = state.graph.nodes.filter((n) => mainTypes.has(n.type) && Math.abs(n.x - mainX) < 45).sort((a, b) => a.y - b.y);
-    let cursorY = seq.length ? seq[0].y : 20;
-    for (const item of seq) {
-      const card = state.nodeEls.get(item.id);
-      item.y = cursorY;
-      if (card) card.style.top = item.y + "px";
-      const h = card?.offsetHeight || 140;
-      cursorY += h + 28;
+    const orderIdx = {};
+    (an?.order || nodes.map((n) => n.id)).forEach((id, i) => { orderIdx[id] = i; });
+    const isMainType = (t) => ["transformer_block", "linear_proj", "matrix_block", "rms_norm", "layer_norm", "cross_attn_adapter", "token_concat_inject", "lm_head"].includes(t);
+
+    const lmNodes = nodes.filter((n) => n.type === "lm_head").sort((a, b) => (orderIdx[a.id] ?? 0) - (orderIdx[b.id] ?? 0));
+    if (!lmNodes.length) {
+      const seq = [];
+      const emb = nodes.filter((n) => n.type === "embed_tokens").sort((a, b) => a.y - b.y)[0];
+      if (emb) seq.push(emb);
+      for (const id of (an?.order || [])) {
+        const n = nodeMap.get(id);
+        if (n && isMainType(n.type) && !seq.includes(n)) seq.push(n);
+      }
+      return seq;
     }
+
+    const rev = [];
+    let cur = lmNodes[0].id;
+    const visited = new Set();
+    const preferPorts = ["hidden", "in", "main", "a"];
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      const n = nodeMap.get(cur);
+      if (!n) break;
+      if (isMainType(n.type)) rev.unshift(n);
+      const inEdges = state.graph.edges.filter((e) => e.target === cur);
+      let best = null;
+      for (const pp of preferPorts) {
+        const cand = inEdges.filter((e) => e.targetPort === pp);
+        if (cand.length) {
+          cand.sort((a, b) => (orderIdx[b.source] ?? 0) - (orderIdx[a.source] ?? 0));
+          best = cand[0];
+          break;
+        }
+      }
+      cur = best ? best.source : null;
+    }
+    const emb = nodes.filter((n) => n.type === "embed_tokens").sort((a, b) => a.y - b.y)[0];
+    if (emb && !rev.includes(emb)) rev.unshift(emb);
+    return rev;
+  }
+
+  function layoutClean(opts = {}) {
+    if (!state.graph) return;
+    const nodes = state.graph.nodes || [];
+    if (!nodes.length) { applyTransform(); return; }
+    measurePorts();
+    const mainSeq = mainChainSequence();
+    const mainSet = new Set(mainSeq.map((n) => n.id));
+
+    const blockXs = mainSeq.filter((n) => n.type === "transformer_block" || n.type === "matrix_block").map((n) => n.x);
+    const mainX = opts.mainX !== undefined ? opts.mainX : (blockXs.length ? Math.round(blockXs.sort((a, b) => a - b)[Math.floor(blockXs.length / 2)]) : 560);
+    const maxMainW = Math.max(...mainSeq.map((n) => state.nodeEls.get(n.id)?.offsetWidth || 236), 236);
+    const leftColX = mainX - 80 - 236;
+    const rightColX = mainX + maxMainW + 80;
+    const gapY = opts.gapY || 36;
+
+    let cursorY = 80;
+    for (const m of mainSeq) {
+      m.x = mainX;
+      m.y = cursorY;
+      const el = state.nodeEls.get(m.id);
+      if (el) { el.style.left = m.x + "px"; el.style.top = m.y + "px"; }
+      const h = el?.offsetHeight || m._h || 200;
+      cursorY += h + gapY;
+    }
+
+    const mainById = new Map(mainSeq.map((n) => [n.id, n]));
+    const inEdges = {}, outEdges = {};
+    for (const n of nodes) { inEdges[n.id] = []; outEdges[n.id] = []; }
+    for (const e of state.graph.edges || []) {
+      if (inEdges[e.target]) inEdges[e.target].push(e.source);
+      if (outEdges[e.source]) outEdges[e.source].push(e.target);
+    }
+
+    const leftTypes = new Set(["vision_encoder", "audio_encoder", "src_ids", "src_image", "src_audio"]);
+    const leftList = [], rightList = [];
+    for (const n of nodes) {
+      if (mainSet.has(n.id)) continue;
+      (leftTypes.has(n.type) ? leftList : rightList).push(n);
+    }
+
+    const placeSide = (list, colX) => {
+      const items = list.map((n) => {
+        let refY = null;
+        for (const nbId of [...(inEdges[n.id] || []), ...(outEdges[n.id] || [])]) {
+          if (mainById.has(nbId)) { refY = mainById.get(nbId).y; break; }
+          for (const nb2 of [...(inEdges[nbId] || []), ...(outEdges[nbId] || [])]) {
+            if (mainById.has(nb2)) { refY = mainById.get(nb2).y; break; }
+          }
+          if (refY !== null) break;
+        }
+        if (refY === null) refY = 120;
+        return { n, refY };
+      }).sort((a, b) => a.refY - b.refY || a.n.y - b.n.y);
+
+      let prevBottom = 0;
+      for (const it of items) {
+        let y = Math.max(60, it.refY);
+        if (y < prevBottom + 24) y = prevBottom + 24;
+        it.n.x = colX;
+        it.n.y = y;
+        const el = state.nodeEls.get(it.n.id);
+        if (el) { el.style.left = colX + "px"; el.style.top = y + "px"; }
+        prevBottom = y + (el?.offsetHeight || 140);
+      }
+    };
+    placeSide(leftList, leftColX);
+    placeSide(rightList, rightColX);
+
     measurePorts();
     updateAllEdgeGeometry();
+    renderStackList();
     saveLocal();
   }
 
   function toggleMoeNode(nid, forceOpen) {
-    const n = getNode(nid);
-    if (!n) return;
-    const card0 = state.nodeEls.get(nid);
-    const oldH = card0?.offsetHeight || n._h || 150;
-    const oldY = n.y;
     const open = forceOpen !== undefined ? forceOpen : !state.moeExpanded.has(nid);
     if (open) state.moeExpanded.add(nid);
     else state.moeExpanded.delete(nid);
     renderNodes();
     renderEdges();
-    const newH = getNode(nid)?._h || 150;
-    const delta = newH - oldH;
-    if (Math.abs(delta) > 2) {
-      for (const m of state.graph.nodes) {
-        if (m.id === nid) continue;
-        if (m.y > oldY + oldH - 20 && Math.abs(m.x - n.x) < 260) {
-          m.y += delta;
-          const el = state.nodeEls.get(m.id);
-          if (el) el.style.top = m.y + "px";
-        }
-      }
-      measurePorts();
-      updateAllEdgeGeometry();
-    }
-    saveLocal();
+    layoutClean();
     const btnAll = $("btn-toggle-all-moe");
     if (btnAll) btnAll.textContent = state.moeExpanded.size > 0 ? "收起全部 MoE 专家" : "展开全部 MoE 专家";
   }
@@ -1345,7 +1521,7 @@
     if (!allOpen) for (const n of moeBlocks) state.moeExpanded.add(n.id);
     renderNodes();
     renderEdges();
-    compactMainChainPositions();
+    layoutClean();
     $("btn-toggle-all-moe").textContent = !allOpen ? "收起全部 MoE 专家" : "展开全部 MoE 专家";
     toast(!allOpen ? `已展开全部 ${moeBlocks.length} 个 MoE 层的专家矩阵` : "已收起全部 MoE 专家");
   }
@@ -1567,6 +1743,8 @@
           <button class="chip-btn" data-ver-ckpt="">不对比</button>
         </div>
         <button id="btn-run-verify" class="btn btn-accent full-width">运行 PyTorch 前向 + 反向验证</button>
+        <button id="btn-run-sampler" class="btn" style="margin-top:6px;width:100%;font-size:11.5px" title="针对掩码扩散模型跑迭代解掩码循环、针对潜变量去噪模型跑 DDIM 去噪循环">跑扩散/去噪采样循环实测</button>
+        <div id="sampler-result-box"></div>
       </div>
       <div id="verify-result-box"></div>
     `;
@@ -2006,7 +2184,8 @@
     state.moeExpanded.clear(); state.moeDemo = {};
     renderGlobalForm();
     await refreshAll(true);
-    fitView();
+    layoutClean();
+    fitReadable();
     toast(`已载入「${label || clean.name || "新设计"}」（按 Ctrl+Z 可撤销返回原图）`, "success");
   }
 
@@ -2308,10 +2487,417 @@
     });
   }
 
+  // ==================== 中层块生成、模板、批量宽度、循环打包 ====================
+  function renderMatrixBlockSvg(n, anNode) {
+    const ex = anNode?.extra || {};
+    const di = ex.d_in || 512, dm = ex.d_mid || 1024, do_ = ex.d_out || di;
+    const mx = Math.max(di, dm, do_, 1);
+    const mode = n.params?.mode || "mlp";
+    const res = n.params?.residual !== false;
+    const pn = n.params?.pre_norm !== false;
+    const bar = (y, label, val, sub, col) => {
+      const w = Math.max(4, Math.min(150, val / mx * 150));
+      return `<text x="4" y="${y + 9}" fill="#cbd5e1" font-size="10">${label}</text>
+        <rect x="52" y="${y}" width="150" height="12" rx="3" fill="rgba(148,163,184,.12)"/>
+        <rect x="52" y="${y}" width="${w}" height="12" rx="3" fill="${col}"/>
+        <text x="208" y="${y + 9}" fill="#94a3b8" font-size="9">${sub}</text>`;
+    };
+    let rows = `<text x="4" y="14" fill="#67e8f9" font-size="10">${pn ? "输入 x → RMSNorm → " : "输入 x → "}${mode === "gated" ? "SwiGLU 门控三矩阵" : "两层 MLP 矩阵"}</text>`;
+    rows += bar(24, "W_in", di, `${di}`, "#64748b");
+    if (mode === "gated") {
+      rows += bar(42, "gate", dm, `${di}×${dm}`, "#60a5fa");
+      rows += bar(60, "up", dm, `${di}×${dm}`, "#818cf8");
+      rows += bar(78, "down", dm, `${dm}×${do_}`, "#34d399");
+    } else {
+      rows += bar(42, "W1", dm, `${di}×${dm}`, "#60a5fa");
+      rows += bar(60, "W2", dm, `${dm}×${do_}`, "#34d399");
+    }
+    let extraY = 100;
+    if (res) {
+      rows += bar(98, "skip", di, di === do_ ? "恒等残差" : `${di}×${do_} (自动投影)`, "#fbbf24");
+      extraY = 118;
+    }
+    rows += `<text x="4" y="${extraY}" fill="#67e8f9" font-size="9.5">本块参数 ${fmtParams(anNode?.params_total || 0)}</text>`;
+    return `<svg viewBox="0 0 330 ${extraY + 12}" style="width:100%;height:auto;background:#0c1426;border-radius:7px;border:1px solid rgba(148,163,184,.12)">${rows}</svg>`;
+  }
+
+  function loadTemplates() {
+    try { return JSON.parse(localStorage.getItem("matrix_studio_tpls_v1") || "[]"); } catch (e) { return []; }
+  }
+
+  function persistTemplates(tpls) {
+    try { localStorage.setItem("matrix_studio_tpls_v1", JSON.stringify(tpls.slice(0, 50))); } catch (e) {}
+  }
+
+  function saveSelectionAsTemplate() {
+    const list = selectedNodesSorted();
+    if (list.length < 2) { toast("请框选至少 2 个节点再存为模板", "error"); return; }
+    const S = new Set(list.map((n) => n.id));
+    const minX = Math.min(...list.map((n) => n.x)), minY = Math.min(...list.map((n) => n.y));
+    const baseName = ($("snap-name")?.value || state.graph.name || "自定义块").slice(0, 16);
+    const tplName = promptNameFallback(`块模板 (${list.length} 节点)`);
+    const nodesCopy = list.map((n) => ({
+      id: n.id, type: n.type, name: n.name, params: JSON.parse(JSON.stringify(n.params || {})),
+      dx: Math.round(n.x - minX), dy: Math.round(n.y - minY),
+    }));
+    const edgesCopy = state.graph.edges.filter((e) => S.has(e.source) && S.has(e.target)).map((e) => ({ ...e }));
+    const tpls = loadTemplates();
+    tpls.unshift({ id: uid("tpl"), name: tplName || baseName, nodes: nodesCopy, edges: edgesCopy, ts: new Date().toLocaleString() });
+    persistTemplates(tpls);
+    renderPalette();
+    toast(`已保存自定义块模板「${tplName || baseName}」，左侧可点击反复实例化`, "success");
+  }
+
+  function promptNameFallback(defName) {
+    // 不弹原生 prompt，使用一个编号友好的默认名，用户可在模板标题自定义前重命名
+    return defName;
+  }
+
+  function applyBatchWidth(w) {
+    const ids = Array.from(state.selectedIds || []);
+    if (!ids.length && state.selectedNodeId) ids.push(state.selectedNodeId);
+    snapshot();
+    let cnt = 0;
+    for (const id of ids) {
+      const n = getNode(id);
+      if (!n) continue;
+      if (n.type === "transformer_block") { n.params.hidden_size = w; cnt++; }
+      else if (n.type === "matrix_block" || n.type === "linear_proj" || n.type === "conv1d_seq") { n.params.out_dim = w; cnt++; }
+    }
+    refreshLight().then(() => { layoutClean(); });
+    toast(`已把 ${cnt} 个选中块的宽度统一设为 ${w}（输入宽度不同处已自动投影）`, "success");
+  }
+
+  function insertNodesIntoMainChain(newBlockNodes) {
+    // 把一组新节点串成一条链，再插入当前主干末端（final_norm/lm_head 之前）
+    if (!newBlockNodes.length) return;
+    for (let i = 0; i < newBlockNodes.length - 1; i++) {
+      const a = newBlockNodes[i], b = newBlockNodes[i + 1];
+      rawWireLink(a.id, mainOutputPort(a) || "out", b.id, mainInputPort(b) || "hidden", !MULTI_PORTS.has(b.type + ":" + (mainInputPort(b) || "hidden")));
+    }
+    const ms = mainChainSequence().filter((n) => n.type !== "lm_head" && !(n.type === "rms_norm" && state.analysis?.nodes?.[n.id]?.is_final_norm));
+    if (ms.length) {
+      const lastOld = ms[ms.length - 1];
+      const lastOldOut = mainOutputPort(lastOld) || "out";
+      const firstNew = newBlockNodes[0], lastNew = newBlockNodes[newBlockNodes.length - 1];
+      const entryTargets = state.graph.edges.filter((e) => e.source === lastOld.id && e.target !== firstNew.id && e.targetPort !== "ctx" && !["motion_bridge", "cross_attn_adapter"].includes(getNode(e.target)?.type));
+      const targets = entryTargets.map((e) => ({ target: e.target, targetPort: e.targetPort }));
+      const dropIds = new Set(entryTargets.map((e) => e.id));
+      state.graph.edges = state.graph.edges.filter((e) => !dropIds.has(e.id));
+      rawWireLink(lastOld.id, lastOldOut, firstNew.id, mainInputPort(firstNew) || "hidden", !MULTI_PORTS.has(firstNew.type + ":" + (mainInputPort(firstNew) || "hidden")));
+      for (const t of targets) {
+        rawWireLink(lastNew.id, mainOutputPort(lastNew) || "out", t.target, t.targetPort, false);
+      }
+    }
+  }
+
+  function runBlockBuilder() {
+    snapshot();
+    const arch = $("bd-arch").value;
+    const D = Math.max(16, Number($("bd-hidden").value) || 512);
+    const innerD = Math.max(16, Number($("bd-inner").value) || D * 2);
+    const ffn = $("bd-ffn").value;
+    const E = Math.max(2, Number($("bd-e").value) || 8);
+    const K = Math.max(1, Number($("bd-k").value) || 2);
+    const heads = Math.max(1, Number($("bd-heads").value) || 8);
+    const kvh = Math.max(1, Math.min(heads, Number($("bd-kvh").value) || heads));
+    const maskMode = $("bd-mask").value;
+    const bstyle = $("bd-bstyle").value;
+    const npos = $("bd-norm").value;
+    const count = Math.max(1, Math.min(64, Number($("bd-count").value) || 1));
+    const originRaw = $("bd-origin").value;
+    const originStart = originRaw !== "" ? Number(originRaw) : null;
+    const placeMode = $("bd-place").value;
+
+    if (arch === "diffusion_latent") {
+      // 生成完整潜变量去噪链（独立放在现有画布右侧或下方）
+      const baseY = state.graph.nodes.length ? Math.max(...state.graph.nodes.map((n) => n.y + 160)) + 200 : 80;
+      const baseX = 560;
+      const newNodes = [];
+      const addN = (t, id, x, y, params, name) => {
+        const n = createNodeDataClient(t, id, x, y, params, name);
+        newNodes.push(n); state.graph.nodes.push(n); return n;
+      };
+      const zin = addN("input_latent", uid("zin"), baseX, baseY, { latent_channels: 64 }, `z_t 输入 (${D} 通道投影)`);
+      const proj = addN("linear_proj", uid("lp"), baseX, baseY + 170, { out_dim: D, activation: "silu" }, `输入投影 → ${D}`);
+      const te = addN("timestep_embed", uid("te"), baseX - 380, baseY + 330, { out_dim: D, mlp_hidden: D }, "时间步 t 嵌入");
+      const ca = addN("merge_add", uid("ca"), baseX, baseY + 330, { auto_project: true, scale_a: 1, scale_b: 1 }, "+ 时间条件");
+      rawWireLink(zin.id, "out", proj.id, "in", true);
+      rawWireLink(proj.id, "out", ca.id, "a", true);
+      rawWireLink(te.id, "out", ca.id, "b", true);
+      let prev = ca;
+      for (let i = 0; i < count; i++) {
+        const b = addN("transformer_block", uid("dit"), baseX, baseY + 480 + i * 20, {
+          hidden_size: D, ffn_type: ffn === "hash_moe" ? "dense" : ffn, intermediate_size: innerD, moe_intermediate_size: innerD,
+          num_experts: E, num_experts_per_tok: K, n_shared_experts: 0, num_attention_heads: heads, num_key_value_heads: kvh,
+          head_dim: Math.max(8, Math.floor(D / heads)), mask_mode: "bidirectional", block_style: bstyle, norm_pos: npos,
+          use_qk_norm: false, swiglu_clamp: false, origin_layer_id: null,
+        }, `DiT 去噪层 ${i + 1}`);
+        b.y = prev.y + 170;
+        rawWireLink(prev.id, "out", b.id, "hidden", true);
+        prev = b;
+      }
+      const fn = addN("rms_norm", uid("fn"), baseX, prev.y + 170, { dim: null }, "输出 RMSNorm");
+      const nh = addN("noise_pred_head", uid("np"), baseX, fn.y + 170, { out_channels: 64 }, "噪声预测头 (64 通道)");
+      rawWireLink(prev.id, "out", fn.id, "in", true);
+      rawWireLink(fn.id, "out", nh.id, "hidden", true);
+      state.selectedIds = new Set(newNodes.map((n) => n.id));
+      state.selectedNodeId = nh.id;
+      $("modal-builder").classList.add("hidden");
+      refreshLight().then(() => { layoutClean(); centerOnNode(nh.id); });
+      toast("已生成潜变量扩散去噪链（可在「检查·显存」或「PyTorch验证」里点采样循环实测）", "success");
+      return;
+    }
+
+    const newBlocks = [];
+    for (let i = 0; i < count; i++) {
+      const type = arch === "matrix" ? "matrix_block" : "transformer_block";
+      let params = {};
+      const origin = originStart !== null ? originStart + i : null;
+      if (type === "matrix_block") {
+        params = { mode: $("bd-mmode").value, out_dim: D, inner_dim: innerD, expand_ratio: innerD / D, residual: true, pre_norm: npos === "pre", act: "silu", dropout: 0, fusion_mode: "sum" };
+      } else {
+        params = {
+          ffn_type: arch === "attention" ? "none" : ffn,
+          mask_mode: maskMode, block_style: bstyle, norm_pos: npos,
+          hidden_size: D, num_attention_heads: heads, num_key_value_heads: kvh,
+          head_dim: Math.max(8, Math.floor(D / heads)), ctx_heads: Math.min(8, heads),
+          num_experts: E, num_experts_per_tok: K, moe_intermediate_size: innerD, n_shared_experts: 0,
+          intermediate_size: innerD, fusion_mode: "sum", origin_layer_id: origin,
+          use_qk_norm: true, swiglu_clamp: state.graph.globals?.swiglu_clamp !== false,
+        };
+      }
+      const n = createNodeDataClient(type, uid("b"), 620, 200 + i * 10, params, `${arch === "matrix" ? "矩阵块" : arch === "loop" ? "循环块" : "层"} #${i + 1} (D=${D})`);
+      if (type === "transformer_block" && arch === "loop") {
+        // 循环块内部封装一个同样配置的 Transformer 层
+        n.type = "loop_block";
+        n.params = {
+          loop_count: Math.max(1, Number($("bd-loops").value) || 4),
+          share_weights: $("bd-share").checked, add_step_embed: true,
+          inner_graph: {
+            name: "内部循环体", globals: Object.assign({}, state.graph.globals, { hidden_size: D }),
+            nodes: [
+              { id: "__in", type: "loop_in", name: "循环输入", x: 480, y: 0, params: { dim: D } },
+              { id: "__blk", type: "transformer_block", name: "循环内层", x: 480, y: 150, params: { ...JSON.parse(JSON.stringify(params)), origin_layer_id: origin } },
+              { id: "__out", type: "loop_out", name: "循环输出", x: 480, y: 320, params: {} },
+            ],
+            edges: [
+              { id: uid("ie"), source: "__in", sourcePort: "out", target: "__blk", targetPort: "hidden" },
+              { id: uid("ie"), source: "__blk", sourcePort: "out", target: "__out", targetPort: "hidden" },
+            ],
+          },
+        };
+      }
+      state.graph.nodes.push(n);
+      newBlocks.push(n);
+    }
+    if (placeMode === "chain") insertNodesIntoMainChain(newBlocks);
+    state.selectedIds = new Set(newBlocks.map((n) => n.id));
+    state.selectedNodeId = newBlocks[0].id;
+    $("modal-builder").classList.add("hidden");
+    refreshLight().then(() => { layoutClean(); fitReadable(); });
+    toast(`已生成 ${newBlocks.length} 个中层块 (D=${D})${placeMode === "chain" ? " 并接入主干" : ""}`, "success");
+  }
+
+  function createNodeDataClient(type, id, x, y, params, name) {
+    const spec = getSpec(type);
+    const full = {};
+    for (const f of (spec.params || [])) full[f.key] = f.default;
+    Object.assign(full, params || {});
+    return { id, type, name: name || spec.label, x, y, params: full };
+  }
+
+  function instantiateTemplate(tplId) {
+    const tp = loadTemplates().find((x) => x.id === tplId);
+    if (!tp) return;
+    snapshot();
+    // 复用 duplicateAndChain 的思路：映射内部节点为全新 ID 插入并可选串接主干
+    const idMap = {};
+    const newNodes = [];
+    for (const nd of tp.nodes) {
+      const nid = uid("ti");
+      idMap[nd.id] = nid;
+      const cp = createNodeDataClient(nd.type, nid, 500 + nd.dx, 200 + nd.dy, JSON.parse(JSON.stringify(nd.params || {})), nd.name);
+      if (cp.type === "transformer_block") cp.params.origin_layer_id = null;
+      state.graph.nodes.push(cp);
+      newNodes.push(cp);
+    }
+    for (const ed of tp.edges) {
+      if (idMap[ed.source] && idMap[ed.target]) {
+        state.graph.edges.push({ id: uniqueEdgeId(), source: idMap[ed.source], sourcePort: ed.sourcePort, target: idMap[ed.target], targetPort: ed.targetPort });
+      }
+    }
+    // 模板内部若已是一串有序节点则按拓扑序接入主干
+    const orderIdx = {};
+    newNodes.forEach((n, i) => { orderIdx[n.id] = i; });
+    // 找模板内部入度为 0 的入口与链尾
+    const inCnt = {};
+    newNodes.forEach((n) => { inCnt[n.id] = 0; });
+    state.graph.edges.forEach((e) => { if (inCnt[e.target] !== undefined) inCnt[e.target]++; });
+    // 只串接“有外部无入度”的单链顶层节点：直接把最后一个新增块插入主干末端前先简单处理成链尾
+    const tailCandidates = newNodes.filter((n) => !state.graph.edges.some((e) => e.source === n.id && newNodes.some((x) => x.id === e.target)));
+    state.selectedIds = new Set(newNodes.map((n) => n.id));
+    state.selectedNodeId = newNodes[0].id;
+    refreshLight().then(() => {
+      layoutClean();
+      toast(`已实例化块模板「${tp.name}」(${newNodes.length} 个节点)，可框选后点「串联」或手动连线`, "success");
+    });
+  }
+
+  function packSelectionAsLoop() {
+    const list = selectedNodesSorted();
+    if (list.length < 1) { toast("请先框选要放进循环体的节点", "error"); return; }
+    const S = new Set(list.map((n) => n.id));
+    snapshot();
+    const minX = Math.min(...list.map((n) => n.x)), minY = Math.min(...list.map((n) => n.y));
+    const maxX = Math.max(...list.map((n) => n.x)), maxY = Math.max(...list.map((n) => n.y + (n._h || 150)));
+
+    // 深拷贝内部节点（重命名防与外部冲突用原 id 也可，内部独立命名空间，但加前缀更稳）
+    const innerNodes = [];
+    const iMap = {};
+    for (const n of list) {
+      const iid = "in_" + n.id;
+      iMap[n.id] = iid;
+      innerNodes.push({ id: iid, type: n.type, name: n.name, x: 420 + (n.x - minX), y: 120 + (n.y - minY), params: JSON.parse(JSON.stringify(n.params || {})) });
+    }
+    const innerEdges = state.graph.edges.filter((e) => S.has(e.source) && S.has(e.target)).map((e) => ({
+      id: uid("ie"), source: iMap[e.source], sourcePort: e.sourcePort, target: iMap[e.target], targetPort: e.targetPort,
+    }));
+
+    const loopInNode = { id: "__loop_in", type: "loop_in", name: "循环输入接口", x: 420, y: 0, params: { dim: null } };
+    const loopOutNode = { id: "__loop_out", type: "loop_out", name: "循环输出接口", x: 420, y: 260 + (maxY - minY), params: {} };
+    innerNodes.unshift(loopInNode);
+    innerNodes.push(loopOutNode);
+
+    // 外部入线映射：进入循环块 hidden 的外部源 -> 在循环体内部从 __loop_in 扇出到这些入口
+    const extIn = state.graph.edges.filter((e) => S.has(e.target) && !S.has(e.source));
+    const entryPairs = [];
+    for (const e of extIn) {
+      const key = iMap[e.target] + "|" + e.targetPort;
+      if (!entryPairs.some((p) => p.key === key)) entryPairs.push({ key, tid: iMap[e.target], tp: e.targetPort });
+    }
+    if (!entryPairs.length) {
+      const first = innerNodes[1];
+      const mp = mainInputPort(first);
+      if (mp) entryPairs.push({ key: first.id + mp, tid: first.id, tp: mp });
+    }
+    for (const ep of entryPairs) {
+      innerEdges.push({ id: uid("ie"), source: "__loop_in", sourcePort: "out", target: ep.tid, targetPort: ep.tp });
+    }
+
+    // 外部出线来源节点 -> 全部通过 __loop_out 传出，再在循环块外分发
+    const extOut = state.graph.edges.filter((e) => S.has(e.source) && !S.has(e.target) && getNode(e.target)?.type !== "motion_bridge");
+    // 选最后一个主输出作为循环输出
+    const exitN = [...list].reverse().find((n) => mainOutputPort(n)) || list[list.length - 1];
+    innerEdges.push({ id: uid("ie"), source: iMap[exitN.id], sourcePort: mainOutputPort(exitN) || "out", target: "__loop_out", targetPort: "hidden" });
+
+    const outerInEdges = extIn.map((e) => ({ ...e }));
+    const outerOutEdges = state.graph.edges.filter((e) => S.has(e.source) && !S.has(e.target)).map((e) => ({ ...e }));
+
+    // 移除 S 及其相连边
+    state.graph.nodes = state.graph.nodes.filter((n) => !S.has(n.id));
+    state.graph.edges = state.graph.edges.filter((e) => !S.has(e.source) && !S.has(e.target));
+
+    const lbId = uid("loop");
+    const dGuess = state.analysis?.nodes?.[exitN.id]?.outputs?.out?.dim || Number(state.graph.globals?.hidden_size || 512);
+    loopInNode.params.dim = dGuess;
+    const lbNode = {
+      id: lbId, type: "loop_block", name: `循环块 (内部 ${list.length} 节点 × T 次)`,
+      x: Math.round((minX + maxX) / 2), y: Math.round(minY), params: {
+        loop_count: 4, share_weights: true, add_step_embed: true,
+        inner_graph: { name: "循环体子图", globals: JSON.parse(JSON.stringify(state.graph.globals)), nodes: innerNodes, edges: innerEdges },
+      },
+    };
+    state.graph.nodes.push(lbNode);
+
+    // 外部入线汇聚到 lb.hidden（取所有外部入口对应的第一条外部入线）
+    if (outerInEdges.length) {
+      const e0 = outerInEdges[0];
+      rawWireLink(e0.source, e0.sourcePort, lbId, "hidden", true);
+    }
+    // 外部出线全部从 lb.out 分发到原目标
+    const seenT = new Set();
+    for (const eo of outerOutEdges) {
+      const k = eo.target + "|" + eo.targetPort;
+      if (seenT.has(k)) continue;
+      seenT.add(k);
+      rawWireLink(lbId, "out", eo.target, eo.targetPort, !MULTI_PORTS.has(getNode(eo.target)?.type + ":" + eo.targetPort));
+    }
+    state.selectedIds = new Set([lbId]);
+    state.selectedNodeId = lbId;
+    refreshLight().then(() => {
+      layoutClean();
+      toast(`已把 ${list.length} 个节点打包成循环块（默认 T=4 共享权重，可在右侧改次数或解包编辑）`, "success");
+    });
+  }
+
+  function unpackLoopBlock(nid) {
+    const lb = getNode(nid);
+    if (!lb || lb.type !== "loop_block" || !lb.params?.inner_graph) return;
+    snapshot();
+    const ig = lb.params.inner_graph;
+    const inNode = (ig.nodes || []).find((n) => n.type === "loop_in");
+    const outNode = (ig.nodes || []).find((n) => n.type === "loop_out");
+    const bodyNodes = (ig.nodes || []).filter((n) => n.type !== "loop_in" && n.type !== "loop_out");
+    const existingIds = new Set(state.graph.nodes.filter((n) => n.id !== nid).map((n) => n.id));
+    const idMap = {};
+    for (const bn of bodyNodes) {
+      let nid2 = "u_" + bn.id;
+      while (existingIds.has(nid2)) nid2 = uid("u");
+      existingIds.add(nid2);
+      idMap[bn.id] = nid2;
+    }
+    const newOuterNodes = bodyNodes.map((bn) => {
+      const cp = JSON.parse(JSON.stringify(bn));
+      cp.id = idMap[bn.id];
+      cp.x = lb.x + (bn.x - 420);
+      cp.y = lb.y + (bn.y - 120);
+      return cp;
+    });
+    // 内部 loop_in 直连的下层入口（解包后接外层 hidden 入边）
+    const inTargets = [];
+    if (inNode) {
+      for (const e of (ig.edges || [])) {
+        if (e.source === inNode.id && idMap[e.target]) inTargets.push({ nid: idMap[e.target], tp: e.targetPort });
+      }
+    }
+    // 内部 loop_out 上游来源（接外层 out 出边）
+    let outSrc = null;
+    if (outNode) {
+      const up = (ig.edges || []).find((e) => e.target === outNode.id);
+      if (up && idMap[up.source]) outSrc = { nid: idMap[up.source], port: up.sourcePort };
+    }
+
+    const extIn = state.graph.edges.filter((e) => e.target === nid).map((e) => ({ ...e }));
+    const extOut = state.graph.edges.filter((e) => e.source === nid).map((e) => ({ ...e }));
+    state.graph.nodes = state.graph.nodes.filter((n) => n.id !== nid);
+    state.graph.edges = state.graph.edges.filter((e) => e.source !== nid && e.target !== nid);
+    for (const n of newOuterNodes) state.graph.nodes.push(n);
+    for (const e of (ig.edges || [])) {
+      if (idMap[e.source] && idMap[e.target]) {
+        state.graph.edges.push({ id: uniqueEdgeId(), source: idMap[e.source], sourcePort: e.sourcePort, target: idMap[e.target], targetPort: e.targetPort });
+      }
+    }
+    const eList = inTargets.length ? inTargets : (newOuterNodes[0] && mainInputPort(newOuterNodes[0]) ? [{ nid: newOuterNodes[0].id, tp: mainInputPort(newOuterNodes[0]) }] : []);
+    for (const ei of extIn) {
+      for (const tg of eList) rawWireLink(ei.source, ei.sourcePort, tg.nid, tg.tp, !MULTI_PORTS.has(getNode(tg.nid)?.type + ":" + tg.tp));
+    }
+    if (outSrc) {
+      for (const eo of extOut) rawWireLink(outSrc.nid, outSrc.port, eo.target, eo.targetPort, false);
+    }
+    state.selectedIds = new Set(newOuterNodes.map((n) => n.id));
+    state.selectedNodeId = newOuterNodes[0]?.id || null;
+    refreshLight().then(() => {
+      layoutClean();
+      toast(`已解包循环块：内部 ${newOuterNodes.length} 个节点已铺回画布，改完可重新框选「打包循环体」`, "success");
+    });
+  }
+
   // ==================== 事件绑定 ====================
   function bindEvents() {
     // 顶栏
     $("btn-load-preset").onclick = () => loadPresetById($("preset-select").value);
+    if ($("btn-lang-toggle")) $("btn-lang-toggle").onclick = () => applyLanguage(state.lang === "en" ? "zh" : "en");
     $("btn-undo").onclick = undo;
     $("btn-help").onclick = () => $("modal-help").classList.remove("hidden");
     $("btn-import-pth").onclick = () => {
@@ -2330,13 +2916,11 @@
       state.stackOpen = !state.stackOpen;
       $("stack-panel").classList.toggle("hidden", !state.stackOpen);
     };
-    $("btn-auto-layout").onclick = async () => {
+    $("btn-auto-layout").onclick = () => {
       snapshot();
-      const r = await fetch("/api/auto_layout", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ graph: state.graph, cols: 1 }),
-      }).then((x) => x.json());
-      if (r.graph) { state.graph = r.graph; await refreshAll(); fitReadable(); toast("已按执行顺序整理单列布局"); }
+      layoutClean();
+      fitReadable();
+      toast("已按实测卡片高度整理无重叠布局");
     };
     $("btn-verify-top").onclick = runVerify;
     $("btn-ckpt-top").onclick = openCkptModal;
@@ -2401,6 +2985,21 @@
       addNodeOfType(b.dataset.qaType, w.x - NODE_W / 2, w.y - 50);
     });
     $("btn-sel-chain").onclick = wireSelectedInSequence;
+    $("btn-sel-width").onclick = () => {
+      const val = Number($("batch-width").value);
+      if (!val || val < 1) { toast("请先输入目标宽度数值", "error"); return; }
+      applyBatchWidth(val);
+    };
+    $("btn-sel-tpl").onclick = saveSelectionAsTemplate;
+    $("btn-sel-loop").onclick = packSelectionAsLoop;
+    $("btn-block-builder").onclick = () => {
+      $("bd-hidden").value = state.graph.globals?.hidden_size || 512;
+      $("bd-inner").value = Math.round((state.graph.globals?.hidden_size || 512) * 2);
+      $("modal-builder").classList.add("hidden"); // 先确保重置后切换
+      $("modal-builder").classList.remove("hidden");
+    };
+    $("bd-arch").onchange = (e) => { $("bd-loop-row").style.display = e.target.value === "loop" ? "block" : "none"; };
+    $("btn-bd-run").onclick = runBlockBuilder;
     $("btn-sel-dup").onclick = () => duplicateAndChainSelected(Number($("rep-total").value));
     $("btn-sel-del").onclick = deleteSelectedNodes;
     $("btn-sel-clear").onclick = () => { state.selectedIds.clear(); syncSelectionVisuals(); };
@@ -2482,6 +3081,8 @@
 
     // 组件库：点击添加 & HTML5 拖入画布
     $("palette").addEventListener("click", (e) => {
+      const tpItem = e.target.closest("[data-tpl-inst]");
+      if (tpItem) { instantiateTemplate(tpItem.dataset.tplInst); return; }
       const item = e.target.closest("[data-palette-type]");
       if (!item) return;
       const w = screenToWorld(viewport.getBoundingClientRect().left + viewport.clientWidth / 2, viewport.getBoundingClientRect().top + viewport.clientHeight / 2);
@@ -2529,7 +3130,7 @@
       snapshot();
       const ids = state.analysis.block_order.slice();
       reorderBlocksTo(ids, true);
-      refreshLight();
+      refreshLight().then(() => layoutClean());
       toast("已按当前执行顺序对齐主干竖列");
     };
     let stackDragId = null;
@@ -2566,7 +3167,7 @@
           order.splice(fromIdx, 1);
           order.splice(toIdx, 0, stackDragId);
           reorderBlocksTo(order, true);
-          refreshLight();
+          refreshLight().then(() => layoutClean());
           toast(`已把该层从 #${fromIdx + 1} 拖动到 #${toIdx + 1} 执行位置`, "success");
         }
       }
@@ -2608,6 +3209,7 @@
         } else if (act === "clone-node" && state.selectedNodeId) cloneNode(state.selectedNodeId);
         else if (act === "delete-node" && state.selectedNodeId) deleteNode(state.selectedNodeId);
         else if (act === "center-node" && state.selectedNodeId) centerOnNode(state.selectedNodeId);
+        else if (act === "unpack-loop" && state.selectedNodeId) unpackLoopBlock(state.selectedNodeId);
         else if (act === "open-help") $("modal-help").classList.remove("hidden");
       }
       const delEdge = e.target.closest("[data-del-edge]");
@@ -2682,6 +3284,20 @@
     // Verify tab 事件
     $("rtab-verify").addEventListener("click", (e) => {
       if (e.target.id === "btn-run-verify") runVerify();
+      if (e.target.id === "btn-run-sampler") {
+        fetch("/api/run_sampler", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ graph: state.graph }) })
+          .then(r => r.json()).then(r => {
+            const b = $("sampler-result-box");
+            if (!b) return;
+            if (r.error) { b.innerHTML = `<div class="issue-item error" style="margin-top:8px">${esc(r.error)}</div>`; return; }
+            const trace = r.mask_count_trace ? `剩余 mask 数轨迹: ${r.mask_count_trace.join(" → ")}` : `每步潜变量范数轨迹: ${r.norm_trajectory.join(" → ")}`;
+            b.innerHTML = `<div class="card" style="margin-top:8px;background:rgba(167,139,250,.08)">
+              <div class="kv-row"><span class="k">采样器</span><span class="v" style="font-size:10.5px">${esc(r.sampler)}</span></div>
+              <div style="font-size:11px;color:#e2e8f0;margin-top:5px">${esc(trace)}</div>
+              <div class="hint-text">${esc(r.note || "")}</div>
+            </div>`;
+          });
+      }
       const chip = e.target.closest("[data-ver-ckpt]");
       if (chip) {
         const k = chip.dataset.verCkpt;
@@ -2770,7 +3386,7 @@
         state.selectedNodeId = null; state.selectedEdgeId = null;
         $("modal-import").classList.add("hidden");
         renderGlobalForm();
-        refreshAll(true).then(() => fitReadable());
+        refreshAll(true).then(() => { layoutClean(); fitReadable(); });
         toast(state.importPreview.restored_full_graph ? "已完整恢复导出的自定义拓扑设计" : "已从权重反向重建图结构并载入画布", "success");
       }
       if (e.target.id === "btn-import-as-source" && state.importPreview?.path) {
@@ -3085,7 +3701,7 @@
     });
   }
 
-  window.MatrixStudio = { state, duplicateAndChainSelected, wireSelectedInSequence, createAtomBlockGraph, createMinimalLMGraph, loadNewGraph };
+  window.MatrixStudio = { applyLanguage, state, duplicateAndChainSelected, wireSelectedInSequence, createAtomBlockGraph, createMinimalLMGraph, loadNewGraph, layoutClean, fitView, toggleAllMoe, runBlockBuilder, packSelectionAsLoop, unpackLoopBlock, applyBatchWidth, saveSelectionAsTemplate, instantiateTemplate };
 
   init().catch((e) => {
     console.error(e);

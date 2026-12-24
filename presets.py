@@ -598,8 +598,112 @@ def preset_from_scratch():
     return b.build()
 
 
+def preset_loop_lm():
+    """LoopLM 循环共享深度示例：一个共享 MoE 循环体迭代 4 次，并带步序编码。"""
+    g = preset_v5()
+    g["name"] = "LoopLM 循环深度示例 (权重共享 + 步序编码)"
+    nodes, edges = g["nodes"], g["edges"]
+    # 只保留前 2 个标准主干层作为输入/输出侧 + 中间一个共享循环块，或全部 16 层替换中间为循环块更清晰：
+    # 构建清爽结构：emb -> blk_in(普通MoE) -> loop_block(内部2层MoE跑3次) -> final_norm -> lm_head
+    new_nodes = []
+    for n in nodes:
+        if n["id"] in ("emb", "blk_0", "final_norm", "lm_head"):
+            if n["id"] == "blk_0":
+                n["name"] = "输入主干层 (第 1 层 MoE)"
+                n["params"]["origin_layer_id"] = 0
+            new_nodes.append(n)
+    inner_g = {
+        "name": "循环体内部", "globals": dict(g["globals"]),
+        "nodes": [
+            create_node("loop_in", "_in", 500, 0, params={"dim": 1536}),
+            create_node("transformer_block", "l0", 500, 150, params={"ffn_type": "hash_moe", "origin_layer_id": 0, "hidden_size": None}, name="内层 0 (可继承)"),
+            create_node("transformer_block", "l1", 500, 310, params={"ffn_type": "moe", "origin_layer_id": 3, "hidden_size": None}, name="内层 1 (继承源第3层)"),
+            create_node("timestep_embed", "step_e", 980, 310, params={"out_dim": 1536, "use_loop_step": True}, name="循环步序嵌入"),
+            create_node("merge_add", "add_s", 500, 470, params={"auto_project": True}, name="叠加步序条件"),
+            create_node("loop_out", "_out", 500, 640, params={}),
+        ],
+        "edges": [
+            {"id": "il1", "source": "_in", "sourcePort": "out", "target": "l0", "targetPort": "hidden"},
+            {"id": "il2", "source": "l0", "sourcePort": "out", "target": "l1", "targetPort": "hidden"},
+            {"id": "il3", "source": "l1", "sourcePort": "out", "target": "add_s", "targetPort": "a"},
+            {"id": "il4", "source": "step_e", "sourcePort": "out", "target": "add_s", "targetPort": "b"},
+            {"id": "il5", "source": "add_s", "sourcePort": "out", "target": "_out", "targetPort": "hidden"},
+        ],
+    }
+    lb = create_node("loop_block", "loop_core", 620, 700, name="共享循环体 (内部 2 层 × 4 次迭代)", params={
+        "loop_count": 4, "share_weights": True, "add_step_embed": True, "inner_graph": inner_g,
+    }, g=g["globals"])
+    new_nodes.append(lb)
+    new_edges = [
+        {"id": "e_in_emb", "source": "emb", "sourcePort": "out", "target": "blk_0", "targetPort": "hidden"},
+        {"id": "e_in_lp", "source": "blk_0", "sourcePort": "out", "target": "loop_core", "targetPort": "hidden"},
+        {"id": "e_lp_fn", "source": "loop_core", "sourcePort": "out", "target": "final_norm", "targetPort": "in"},
+        {"id": "e_fn_lm", "source": "final_norm", "sourcePort": "out", "target": "lm_head", "targetPort": "hidden"},
+    ]
+    return {"name": g["name"], "globals": g["globals"], "nodes": new_nodes, "edges": new_edges}
+
+
+def preset_diffusion_lm():
+    """掩码扩散语言模型示例（LLaDA/Dream 思路）：全双向注意力主干，配合 generate_diffusion 采样。"""
+    b = GraphBuilder({
+        "hidden_size": 1024, "vocab_size": 32000, "seq_len": 1024,
+        "num_attention_heads": 16, "num_key_value_heads": 8, "head_dim": 64,
+        "num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 1408,
+        "n_shared_experts": 0, "swiglu_clamp": False, "intermediate_size": 2816,
+    }, "掩码扩散语言模型 (LLaDA 风格 · 双向注意力)")
+    x, y0, dy = 620, 180, 148
+    emb = b.add("embed_tokens", "emb", x, 10, name="词嵌入表 (含 <MASK> token 扩展词表)")
+    prev = emb
+    for i in range(6):
+        bid = f"b{i}"
+        b.add("transformer_block", bid, x, y0 + i * dy, params={
+            "ffn_type": "moe" if i % 2 else "dense", "mask_mode": "bidirectional",
+            "block_style": "serial", "norm_pos": "pre", "use_qk_norm": False, "origin_layer_id": None,
+        }, name=f"双向层 {i + 1} ({'MoE' if i % 2 else 'Dense'})")
+        b.link(prev, "out", bid, "hidden")
+        prev = bid
+    fn = b.add("rms_norm", "fn", x, y0 + 6 * dy + 8)
+    lm = b.add("lm_head", "lm", x, y0 + 6 * dy + 150, params={"vocab_size": 32000, "strip_injected": True})
+    b.link(prev, "out", fn, "in")
+    b.link(fn, "out", lm, "hidden")
+    return b.build()
+
+
+def preset_latent_diffusion():
+    """潜变量/序列 DiT 式去噪骨干：input_latent + timestep_embed 条件相加 + 双向注意力 + noise_pred_head。"""
+    b = GraphBuilder({
+        "hidden_size": 512, "vocab_size": 1000, "seq_len": 64,
+        "num_attention_heads": 8, "num_key_value_heads": 8, "head_dim": 64,
+        "intermediate_size": 1024, "swiglu_clamp": False,
+    }, "潜变量 DiT 扩散去噪示例 (序列 z_t + t 条件)")
+    zin = b.add("input_latent", "zin", 520, 10, params={"latent_channels": 64}, name="连续潜变量输入 z_t [B,L,64]")
+    proj = b.add("linear_proj", "proj_in", 520, 170, params={"out_dim": 512, "activation": "silu"}, name="输入投影 64→512")
+    te = b.add("timestep_embed", "t_emb", 120, 330, params={"out_dim": 512, "mlp_hidden": 256}, name="扩散步 t 时间嵌入")
+    ca = b.add("merge_add", "cond_add", 520, 330, params={"auto_project": True, "scale_a": 1.0, "scale_b": 1.0}, name="隐状态 + 时间条件")
+    b.link(zin, "out", proj, "in")
+    b.link(proj, "out", ca, "a")
+    b.link(te, "out", ca, "b")
+    prev = ca
+    for i in range(4):
+        bid = f"dit_{i}"
+        b.add("transformer_block", bid, 520, 480 + i * 148, params={
+            "ffn_type": "dense", "intermediate_size": 1024, "mask_mode": "bidirectional",
+            "block_style": "serial" if i % 2 == 0 else "parallel", "use_qk_norm": False, "swiglu_clamp": False, "origin_layer_id": None,
+        }, name=f"DiT 去噪层 {i+1} ({'串行' if i%2==0 else '并行'})")
+        b.link(prev, "out", bid, "hidden")
+        prev = bid
+    fn = b.add("rms_norm", "fn", 520, 480 + 4 * 148, name="最终 RMSNorm")
+    np_h = b.add("noise_pred_head", "nph", 520, 480 + 4 * 148 + 140, params={"out_channels": 64}, name="噪声预测头 (输出 64 通道)")
+    b.link(prev, "out", fn, "in")
+    b.link(fn, "out", np_h, "hidden")
+    return b.build()
+
+
 def get_presets():
     return [
+        {"id": "loop_lm", "name": "LoopLM 循环深度示例 (共享权重循环)", "desc": "共享 2 层 MoE 循环体迭代 4 次，内部注入循环步序嵌入；可从 V5 继承内层权重。", "graph": preset_loop_lm()},
+        {"id": "diffusion_lm", "name": "掩码扩散语言模型 (LLaDA 风格双向)", "desc": "全双向注意力（非因果掩码）主干，输出全词表 logits，配 generate_diffusion 迭代解掩码。", "graph": preset_diffusion_lm()},
+        {"id": "latent_diffusion", "name": "潜变量 DiT 扩散去噪示例", "desc": "input_latent(z_t) + 时间步嵌入 t + 双向注意力混合块 + noise_pred_head(64通道)，支持 MSE 去噪损失与 DDIM 采样。", "graph": preset_latent_diffusion()},
         {"id": "from_scratch", "name": "从零纯积木示例 (无现成Transformer块)", "desc": "不用任何现成组合块：显式输入源 + LayerNorm/Linear/Conv1D/Sigmoid/门控相乘/表达式 拼出自定义块 + 纯注意力子层，演示平地起高楼。", "graph": preset_from_scratch()},
         {"id": "playground", "name": "多模态实验台 · 紧凑全要素 (新手推荐)", "desc": "仅 6 层一屏看清：视觉+音频 ctx 注入、跨层跳连、多路并联融合、256 瓶颈旁路、MTP 与 64D VRM 动作层桥。", "graph": preset_playground()},
         {"id": "v5", "name": "Nightmare V5 · 1.5B MoE (64k 词表)", "desc": "当前主力模型：16 层、前 3 层哈希路由、8 专家 top-2 + 1 共享专家。100% 继承 V5 权重。", "graph": preset_v5()},

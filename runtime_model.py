@@ -50,8 +50,9 @@ def repeat_kv(x, n_rep: int):
 
 
 class Attention(nn.Module):
-    def __init__(self, hidden_size, num_heads, num_kv_heads, head_dim, use_qk_norm=True, rms_eps=1e-6, dropout=0.0):
+    def __init__(self, hidden_size, num_heads, num_kv_heads, head_dim, use_qk_norm=True, rms_eps=1e-6, dropout=0.0, mask_mode='causal'):
         super().__init__()
+        self.mask_mode = mask_mode
         self.n_local_heads = num_heads
         self.n_local_kv_heads = num_kv_heads
         self.n_rep = num_heads // num_kv_heads
@@ -83,12 +84,15 @@ class Attention(nn.Module):
         xk = repeat_kv(xk, self.n_rep)
         xv = repeat_kv(xv, self.n_rep)
         dp = self.dropout if self.training else 0.0
+        is_causal_flag = (getattr(self, "mask_mode", "causal") != "bidirectional")
         if attention_mask is None or bool(torch.all(attention_mask == 1)):
-            out = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=dp, is_causal=True)
+            out = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=dp, is_causal=is_causal_flag)
         else:
-            # bool mask: True 表示允许关注；避免触发展开成 float -inf 的慢速手写路径
-            causal = torch.ones((seq_len, seq_len), dtype=torch.bool, device=x.device).tril()
-            keep = attention_mask[:, None, None, :].bool() & causal[None, None, :, :]
+            if is_causal_flag:
+                base_m = torch.ones((seq_len, seq_len), dtype=torch.bool, device=x.device).tril()
+                keep = attention_mask[:, None, None, :].bool() & base_m[None, None, :, :]
+            else:
+                keep = attention_mask[:, None, None, :].bool().expand(bsz, 1, seq_len, seq_len)
             out = F.scaled_dot_product_attention(xq, xk, xv, attn_mask=keep, dropout_p=dp)
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         return self.o_proj(out)
@@ -236,6 +240,131 @@ class Conv1dSeq(nn.Module):
         return y
 
 
+
+class MatrixBlock(nn.Module):
+    def __init__(self, d_in, d_mid, d_out, mode="mlp", act="silu", residual=True, pre_norm=True, dropout=0.0, eps=1e-6):
+        super().__init__()
+        self.mode = mode
+        self.act = act
+        self.residual = bool(residual)
+        self.dropout = float(dropout or 0.0)
+        self.norm = RMSNorm(d_in, eps=eps) if pre_norm else None
+        if mode == "gated":
+            self.gate_proj = nn.Linear(d_in, d_mid, bias=False)
+            self.up_proj = nn.Linear(d_in, d_mid, bias=False)
+            self.down_proj = nn.Linear(d_mid, d_out, bias=False)
+        else:
+            self.proj_in = nn.Linear(d_in, d_mid, bias=False)
+            self.proj_out = nn.Linear(d_mid, d_out, bias=False)
+        self.skip_proj = nn.Linear(d_in, d_out, bias=False) if (self.residual and d_in != d_out) else None
+
+    def _act(self, x):
+        if self.act == "gelu":
+            return F.gelu(x)
+        if self.act == "relu":
+            return F.relu(x)
+        if self.act == "tanh":
+            return torch.tanh(x)
+        return F.silu(x)
+
+    def forward(self, x):
+        h = self.norm(x) if self.norm is not None else x
+        if self.mode == "gated":
+            y = self.down_proj(self._act(self.gate_proj(h)) * self.up_proj(h))
+        else:
+            y = self.proj_out(self._act(self.proj_in(h)))
+        if self.dropout > 0:
+            y = F.dropout(y, self.dropout, self.training)
+        if self.residual:
+            sk = self.skip_proj(x) if self.skip_proj is not None else x
+            return sk + y
+        return y
+
+
+class TimestepEmbed(nn.Module):
+    def __init__(self, out_dim, mlp_hidden=None, use_loop_step=False, max_period=10000.0):
+        super().__init__()
+        self.freq_dim = 128
+        self.max_period = float(max_period)
+        self.out_dim = out_dim
+        self.use_loop_step = bool(use_loop_step)
+        h = int(mlp_hidden or out_dim)
+        self.proj1 = nn.Linear(self.freq_dim, h, bias=True)
+        self.proj2 = nn.Linear(h, out_dim, bias=True)
+
+    def forward(self, timesteps=None, batch_size=1, device=None, step_idx=0):
+        dev = device or next(self.parameters()).device
+        if self.use_loop_step:
+            t = torch.full((batch_size,), float(step_idx), device=dev, dtype=torch.float32)
+        elif timesteps is not None:
+            t = torch.as_tensor(timesteps, dtype=torch.float32, device=dev).flatten()
+            if t.numel() == 1:
+                t = t.repeat(batch_size)
+            if t.numel() != batch_size:
+                t = t[:batch_size]
+        else:
+            t = torch.zeros((batch_size,), device=dev, dtype=torch.float32)
+        idx = torch.arange(0, self.freq_dim, 2, device=dev, dtype=torch.float32)
+        freqs = torch.exp(-math.log(self.max_period) * idx / self.freq_dim)
+        args = t[:, None] * freqs[None, :]
+        emb = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)  # [B, 128]
+        y = self.proj2(F.silu(self.proj1(emb)))
+        return y.unsqueeze(1)  # [B, 1, out_dim]
+
+
+class LoopBlock(nn.Module):
+    def __init__(self, inner_graph, hidden_dim, loop_count=4, share_weights=True, add_step_embed=True, globals_ref=None):
+        super().__init__()
+        import copy as _copy
+        self.T = max(1, min(int(loop_count), 128))
+        self.share = bool(share_weights)
+        self.add_step = bool(add_step_embed)
+        self.hidden_dim = int(hidden_dim)
+        ig = _copy.deepcopy(inner_graph)
+        ig.setdefault("globals", {})
+        if globals_ref:
+            base_g = dict(globals_ref)
+            base_g.update(ig["globals"])
+            base_g["hidden_size"] = self.hidden_dim
+            ig["globals"] = base_g
+        for n in ig["nodes"]:
+            if n["type"] == "loop_in":
+                n.setdefault("params", {})["dim"] = self.hidden_dim
+        self.inner_graph = ig
+        if self.share:
+            self.body = GraphModel(ig, nested=True)
+            self.bodies = None
+        else:
+            self.body = None
+            self.bodies = nn.ModuleList([GraphModel(ig, nested=True) for _ in range(self.T)])
+        self.step_scale = nn.Parameter(torch.ones(1)) if self.add_step else None
+        if self.add_step:
+            # 非持久正弦表 (T, D)
+            d = self.hidden_dim
+            pe = torch.zeros(self.T, d)
+            pos = torch.arange(0, self.T, dtype=torch.float32).unsqueeze(1)
+            div = torch.exp(torch.arange(0, d, 2, dtype=torch.float32) * (-math.log(10000.0) / d))
+            pe[:, 0::2] = torch.sin(pos * div)
+            pe[:, 1::2] = torch.cos(pos * div[: pe[:, 1::2].shape[1]])
+            self.register_buffer("step_pe", pe, persistent=False)
+        else:
+            self.step_pe = None
+
+    def forward(self, x, step_idx_offset=0, pixel_values=None, audio_mel=None, timesteps=None):
+        for i in range(self.T):
+            t_idx = step_idx_offset + i
+            if self.add_step and self.step_scale is not None:
+                pe_t = self.step_pe[i].view(1, 1, -1).to(device=x.device, dtype=x.dtype)
+                x = x + self.step_scale.to(x.dtype) * pe_t
+            net = self.body if self.share else self.bodies[i]
+            out = net(input_hidden=x, step_idx=t_idx, pixel_values=pixel_values, audio_mel=audio_mel, timesteps=timesteps)
+            nx = out.get("loop_out")
+            if nx is None:
+                raise RuntimeError("循环块内部缺少 loop_out 输出")
+            x = nx
+        return x
+
+
 class CrossAttnAdapter(nn.Module):
     def __init__(self, hidden_size, context_dim, num_heads=8, gate_init=0.0, rms_eps=1e-6):
         super().__init__()
@@ -270,11 +399,14 @@ class TransformerBlock(nn.Module):
         d = layer_cfg["hidden_size"]
         self.layer_id = layer_cfg.get("exec_index", 0)
         self.ffn_type = layer_cfg["ffn_type"]
+        self.block_style = layer_cfg.get("block_style", "serial")
+        self.norm_pos = layer_cfg.get("norm_pos", "pre")
         self.rope_mode = layer_cfg.get("rope_mode", "rope")
         self.self_attn = Attention(
             d, layer_cfg["num_attention_heads"], layer_cfg["num_key_value_heads"],
             layer_cfg["head_dim"], layer_cfg.get("use_qk_norm", True),
             layer_cfg.get("rms_norm_eps", 1e-6), layer_cfg.get("dropout", 0.0),
+            layer_cfg.get("mask_mode", "causal"),
         )
         self.input_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6))
         self.post_attention_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6)) if self.ffn_type != "none" else None
@@ -297,16 +429,39 @@ class TransformerBlock(nn.Module):
         else:
             self.cross_attn = None
 
+    def _mlp(self, h, token_ids):
+        if isinstance(self.mlp, HashRoutedFFN):
+            return self.mlp(h, token_ids=token_ids)
+        return self.mlp(h)
+
     def forward(self, x, position_embeddings, attention_mask=None, token_ids=None, ctx=None):
+        if self.ffn_type == "none":
+            x = x + self.self_attn(self.input_layernorm(x), position_embeddings, attention_mask, self.rope_mode)
+            if self.cross_attn is not None and ctx is not None:
+                x = self.cross_attn(x, ctx)
+            return x
+
+        if self.block_style == "parallel":
+            # PaLM 式并行：Attn 与 FFN 并联汇入残差
+            a_out = self.self_attn(self.input_layernorm(x), position_embeddings, attention_mask, self.rope_mode)
+            m_out = self._mlp(self.post_attention_layernorm(x), token_ids)
+            x = x + a_out + m_out
+            if self.cross_attn is not None and ctx is not None:
+                x = self.cross_attn(x, ctx)
+            return x
+
+        if self.norm_pos == "post":
+            x = self.input_layernorm(x + self.self_attn(x, position_embeddings, attention_mask, self.rope_mode))
+            if self.cross_attn is not None and ctx is not None:
+                x = self.cross_attn(x, ctx)
+            x = self.post_attention_layernorm(x + self._mlp(x, token_ids))
+            return x
+
+        # 默认 Pre-Norm 串行
         x = x + self.self_attn(self.input_layernorm(x), position_embeddings, attention_mask, self.rope_mode)
         if self.cross_attn is not None and ctx is not None:
             x = self.cross_attn(x, ctx)
-        if self.mlp is not None:
-            h = self.post_attention_layernorm(x)
-            if isinstance(self.mlp, HashRoutedFFN):
-                x = x + self.mlp(h, token_ids=token_ids)
-            else:
-                x = x + self.mlp(h)
+        x = x + self._mlp(self.post_attention_layernorm(x), token_ids)
         return x
 
 
@@ -624,8 +779,9 @@ def _inner_key_variants(is_block, pname):
 class GraphModel(nn.Module):
     """按 graph dict 动态构建并在拓扑序上执行节点。"""
 
-    def __init__(self, graph: dict):
+    def __init__(self, graph: dict, nested: bool = False):
         super().__init__()
+        self.nested = bool(nested)
         from graph_schema import analyze_graph, block_spec_params, default_globals, num  # 内部引用（导出时内嵌替换）
         self.graph = copy.deepcopy(graph)
         self.g = default_globals(graph.get("globals"))
@@ -653,6 +809,20 @@ class GraphModel(nn.Module):
             mod = None
             if t == "embed_tokens":
                 mod = nn.Embedding(num(_pval(p, "vocab_size", self.g, 64000)), num(_pval(p, "hidden_size", self.g, 1536)))
+            elif t == "loop_block":
+                m_in = self._input_meta(analysis, nid, "hidden")
+                d_in = m_in["dim"] if m_in else num(self.g.get("hidden_size"), 512)
+                ig_raw = p.get("inner_graph") or default_loop_inner_graph(d_in)
+                mod = LoopBlock(ig_raw, d_in, num(p.get("loop_count"), 4), p.get("share_weights") is not False,
+                                p.get("add_step_embed") is not False, globals_ref=self.g)
+            elif t == "matrix_block":
+                from graph_schema import matrix_block_dims
+                m_in = self._input_meta(analysis, nid, "hidden")
+                d_in0 = m_in["dim"] if m_in else num(self.g.get("hidden_size"), 512)
+                d_in, d_mid, d_out = matrix_block_dims(p, d_in0, self.g)
+                mod = MatrixBlock(d_in, d_mid, d_out, p.get("mode") or "mlp", p.get("act") or "silu",
+                                  p.get("residual") is not False, p.get("pre_norm") is not False,
+                                  float(p.get("dropout") or 0.0), float(self.g.get("rms_norm_eps", 1e-6)))
             elif t == "transformer_block":
                 bp = block_spec_params(p, self.g)
                 m_ctx = self._input_meta(analysis, nid, "ctx")
@@ -667,6 +837,9 @@ class GraphModel(nn.Module):
                     "swiglu_clamp": bool(p.get("swiglu_clamp") if p.get("swiglu_clamp") is not None else self.g.get("swiglu_clamp", True)),
                     "rms_norm_eps": eps, "dropout": float(self.g.get("dropout", 0.0)),
                     "ctx_dim": m_ctx["dim"] if m_ctx else None,
+                    "mask_mode": p.get("mask_mode") or "causal",
+                    "block_style": p.get("block_style") or "serial",
+                    "norm_pos": p.get("norm_pos") or "pre",
                     "ctx_heads": num(p.get("ctx_heads"), 8),
                     "ctx_gate_init": float(p.get("ctx_gate_init", 0.0) or 0.0),
                     "exec_index": analysis["nodes"][nid]["exec_index"],
@@ -729,7 +902,18 @@ class GraphModel(nn.Module):
                 d = mh["dim"] if mh else num(self.g.get("hidden_size"), 1536)
                 v = num(_pval(p, "vocab_size", self.g, self.g["vocab_size"]))
                 mod = nn.Linear(d, v, bias=False)
-            elif t in ("src_ids", "src_image", "src_audio"):
+            elif t in ("src_ids", "src_image", "src_audio", "input_latent"):
+                mod = nn.Identity()
+            elif t == "timestep_embed":
+                d_out = num(_pval(p, "out_dim", self.g, self.g["hidden_size"]), self.g["hidden_size"])
+                h_mid = num(p.get("mlp_hidden"), 0) if p.get("mlp_hidden") not in (None, "") else d_out
+                mod = TimestepEmbed(d_out, h_mid, bool(p.get("use_loop_step", False)))
+            elif t == "noise_pred_head":
+                mh = self._input_meta(analysis, nid, "hidden")
+                d_in = mh["dim"] if mh else num(self.g.get("hidden_size"), 64)
+                c_out = num(p.get("out_channels"), 0) if p.get("out_channels") not in (None, "") else d_in
+                mod = nn.Linear(d_in, c_out, bias=True)
+            elif t in ("loop_in", "loop_out"):
                 mod = nn.Identity()
             elif t == "layer_norm":
                 m_in = self._input_meta(analysis, nid, "in")
@@ -830,6 +1014,10 @@ class GraphModel(nn.Module):
                 cmap[nid] = "model.norm" if nid == self.final_norm_id else f"norm_extra.{nid}"
             elif t == "lm_head":
                 cmap[nid] = "lm_head"
+            elif t == "matrix_block":
+                cmap[nid] = f"matrix_blocks.{nid}"
+            elif t == "loop_block":
+                cmap[nid] = f"loop_blocks.{nid}"
             elif t == "mtp_head":
                 cmap[nid] = "mtp"
             elif t == "vision_encoder":
@@ -858,9 +1046,15 @@ class GraphModel(nn.Module):
         cos, sin = self._rope_cache[key]
         return cos[start:end].to(device), sin[start:end].to(device)
 
-    def forward(self, input_ids=None, attention_mask=None, pixel_values=None, audio_mel=None, labels=None, **kwargs):
+    def forward(self, input_ids=None, attention_mask=None, pixel_values=None, audio_mel=None, labels=None,
+                input_hidden=None, step_idx=0, timesteps=None, latents=None, noise_target=None, **kwargs):
         if input_ids is None:
-            bsz, seq_len = 1, int(self.g.get("seq_len", 64))
+            if input_hidden is not None:
+                bsz, seq_len = input_hidden.shape[0], input_hidden.shape[1]
+            elif latents is not None and torch.is_tensor(latents) and latents.ndim >= 2:
+                bsz, seq_len = latents.shape[0], latents.shape[1]
+            else:
+                bsz, seq_len = 1, min(int(self.g.get("seq_len", 64)), 64)
             input_ids = torch.zeros((bsz, seq_len), dtype=torch.long, device=next(self.parameters()).device)
         else:
             seq_len = input_ids.shape[1]
@@ -870,6 +1064,8 @@ class GraphModel(nn.Module):
         ce_loss = None
         mtp_losses = []
         aux = {}
+        loop_out_tensor = None
+        noise_pred_tensor = None
 
         for nid in self.exec_order:
             n = self.nodes[nid]
@@ -893,6 +1089,10 @@ class GraphModel(nn.Module):
                 ids = in_v.get("ids", input_ids)
                 out = mod(ids)
                 values[(nid, "out")] = out
+            elif t == "loop_block":
+                values[(nid, "out")] = mod(in_v.get("hidden"), 0, pixel_values, audio_mel, timesteps)
+            elif t == "matrix_block":
+                values[(nid, "out")] = mod(in_v.get("hidden"))
             elif t == "transformer_block":
                 x = in_v.get("hidden")
                 if x is None:
@@ -962,6 +1162,23 @@ class GraphModel(nn.Module):
                 if lm_logits is None or self.topo_pos[nid] > self.topo_pos.get(self._last_lm_node, -1):
                     lm_logits = logits
                     self._last_lm_node = nid
+            elif t == "loop_in":
+                if input_hidden is None:
+                    raise RuntimeError(f"loop_in 节点 {nid} 缺少外部传入的 input_hidden")
+                values[(nid, "out")] = input_hidden
+            elif t == "loop_out":
+                y = in_v.get("hidden")
+                values[(nid, "out")] = y
+                loop_out_tensor = y
+            elif t == "input_latent":
+                zin = in_v.get("in") if in_v.get("in") is not None else latents
+                if zin is None:
+                    zin = torch.zeros((input_ids.shape[0], input_ids.shape[1], int(p.get("latent_channels") or 64)), device=input_ids.device)
+                values[(nid, "out")] = zin
+            elif t == "timestep_embed":
+                values[(nid, "out")] = mod(timesteps, input_ids.shape[0], input_ids.device, step_idx)
+            elif t == "noise_pred_head":
+                values[(nid, "out")] = mod(in_v.get("hidden"))
             elif t == "src_ids":
                 values[(nid, "out")] = input_ids
             elif t == "src_image":
@@ -1044,12 +1261,26 @@ class GraphModel(nn.Module):
             L = min(shift_logits.shape[1], shift_labels.shape[1])
             ce_loss = F.cross_entropy(shift_logits[:, :L].reshape(-1, shift_logits.shape[-1]).float(), shift_labels[:, :L].reshape(-1), ignore_index=-100)
         total_loss = None
+        diff_loss = None
+        for nid, n in self.nodes.items():
+            if n["type"] == "noise_pred_head":
+                cand = values.get((nid, "out"))
+                if cand is not None:
+                    noise_pred_tensor = cand
+        if noise_target is not None and noise_pred_tensor is not None:
+            Lm = min(noise_pred_tensor.shape[1], noise_target.shape[1])
+            diff_loss = F.mse_loss(noise_pred_tensor[:, -Lm:].float(), noise_target[:, -Lm:].float())
         if ce_loss is not None:
             total_loss = ce_loss + aux_loss + seq_loss + (sum(mtp_losses) if mtp_losses else torch.zeros((), device=dev))
+        if diff_loss is not None:
+            total_loss = (total_loss + diff_loss) if total_loss is not None else diff_loss
 
         # 避免跨 forward 状态泄漏
         self._last_lm_node = None
         return {
+            "loop_out": loop_out_tensor,
+            "noise_pred": noise_pred_tensor,
+            "diffusion_loss": diff_loss,
             "logits": lm_logits,
             "loss": total_loss,
             "ce_loss": ce_loss,
@@ -1105,6 +1336,88 @@ class GraphModel(nn.Module):
         finally:
             if was_training:
                 self.train()
+
+    @torch.no_grad()
+    def generate_diffusion(self, prompt_ids, mask_token_id, gen_length=32, steps=32, temperature=0.8, top_p=0.95):
+        """掩码扩散语言模型迭代解掩码采样（LLaDA/Dream 思路，需配合双向注意力层）。"""
+        was_training = self.training
+        self.eval()
+        try:
+            bsz = prompt_ids.shape[0]
+            dev = prompt_ids.device
+            gen_len = max(1, int(gen_length))
+            n_steps = max(1, min(int(steps), gen_len))
+            resp = torch.full((bsz, gen_len), int(mask_token_id), dtype=prompt_ids.dtype, device=dev)
+            cur = torch.cat([prompt_ids, resp], dim=1)
+            plen = prompt_ids.shape[1]
+            for st in range(n_steps):
+                out = self.forward(input_ids=cur)
+                logits = out["logits"][:, plen:plen + gen_len, :].float()
+                if temperature and temperature > 0:
+                    probs = F.softmax(logits / max(float(temperature), 1e-5), dim=-1)
+                    if top_p and top_p < 1.0:
+                        sp, si = torch.sort(probs, descending=True, dim=-1)
+                        cum = torch.cumsum(sp, dim=-1)
+                        keep = cum <= top_p
+                        keep[..., 0] = True
+                        sp = torch.where(keep, sp, torch.zeros_like(sp))
+                        sp = sp / sp.sum(-1, keepdim=True).clamp_min(1e-12)
+                        sample_sorted = torch.multinomial(sp.view(-1, sp.shape[-1]), 1).view(bsz, gen_len, 1)
+                        chosen = si.gather(-1, sample_sorted).squeeze(-1)
+                        conf = torch.gather(sp, -1, sample_sorted).squeeze(-1)
+                    else:
+                        chosen = torch.multinomial(probs.view(-1, probs.shape[-1]), 1).view(bsz, gen_len)
+                        conf = probs.gather(-1, chosen.unsqueeze(-1)).squeeze(-1)
+                else:
+                    probs = F.softmax(logits, dim=-1)
+                    conf, chosen = torch.max(probs, dim=-1)
+                is_masked = (cur[:, plen:] == int(mask_token_id))
+                conf = torch.where(is_masked, conf, torch.full_like(conf, -1.0))
+                remain = int(is_masked.sum().item())
+                if remain == 0:
+                    break
+                rem_steps = n_steps - st
+                k = max(1, math.ceil(remain / rem_steps))
+                flat_conf = conf.reshape(-1)
+                k = min(k, flat_conf.numel())
+                top_pos = torch.topk(flat_conf, k=k).indices
+                mask_flat = torch.zeros_like(flat_conf, dtype=torch.bool)
+                mask_flat[top_pos] = True
+                mask2d = mask_flat.view(bsz, gen_len) & is_masked
+                new_resp = torch.where(mask2d, chosen.to(cur.dtype), cur[:, plen:])
+                cur = torch.cat([cur[:, :plen], new_resp], dim=1)
+            return cur
+        finally:
+            if was_training:
+                self.train()
+
+    def _cos_alpha_bar(self, t_val):
+        # t_val 在 [0, 1000] 区间（标准 DDPM t）
+        x = (t_val / 1000.0 + 0.008) / 1.008
+        return (torch.cos(x * math.pi / 2.0) ** 2).clamp_min(1e-5)
+
+    @torch.no_grad()
+    def sample_latents(self, shape, steps=24, max_t=1000):
+        """序列/潜变量扩散 DDIM (eta=0) 去噪采样循环，使用 input_latent + noise_pred_head。"""
+        steps = max(1, min(int(steps), 500))
+        dev = next(self.parameters()).device
+        z = torch.randn(tuple(shape), device=dev)
+        ts = torch.linspace(max_t, 0, steps + 1, device=dev)
+        for i in range(steps):
+            t_cur, t_prev = ts[i], ts[i + 1]
+            ab_t = self._cos_alpha_bar(t_cur)
+            ab_prev = self._cos_alpha_bar(t_prev)
+            tb = torch.full((z.shape[0],), float(t_cur.item()), device=dev)
+            out = self.forward(latents=z, timesteps=tb)
+            eps = out.get("noise_pred")
+            if eps is None:
+                raise RuntimeError("sample_latents 需要图中至少一个 noise_pred_head 输出")
+            if tuple(eps.shape) != tuple(z.shape):
+                raise RuntimeError(f"noise_pred 形状 {tuple(eps.shape)} 与潜变量形状 {tuple(z.shape)} 不一致，请对齐 noise_pred_head.out_channels")
+            x0 = (z - torch.sqrt(1.0 - ab_t) * eps) / torch.sqrt(ab_t)
+            z = torch.sqrt(ab_prev) * x0 + torch.sqrt(1.0 - ab_prev) * eps
+        return z
+
 
     def canonical_state_dict(self):
         """导出与 MiniMind V4/V5 对齐的 state_dict 键名。"""
@@ -1276,24 +1589,41 @@ def save_model_weights(model, out_path, fmt=None):
         _os.replace(tmp, out_path)
 
 
-def inherit_weights(model: GraphModel, source, mode="origin", dtype=torch.float16):
+def inherit_weights(model: GraphModel, source, mode="origin", dtype=torch.float16, _used_src=None, _seen_ptr=None, _matched=None, _new=None):
     """
-    把 source (.pth 路径或 state_dict) 的权重按键名/形状继承到 model。
-    mode='origin': transformer_block 按 origin_layer_id（缺省回退执行位置）映射源层；
-    mode='position': 按新模型执行位置 model.layers.{exec_index} 映射源层。
+    把 source (.pth/.safetensors/目录路径、WeightsReader 或 state_dict) 的权重继承到新模型。
+    支持普通层、融合模块与 loop_block 内部层（含共享与独立循环权重）。
     """
     if source is None:
         src = {}
-    elif isinstance(source, (str, bytes)):
+    elif isinstance(source, (str, bytes, Path)):
         src = load_checkpoint_mmap(source)
     else:
         src = source
-    src_keys = set(src.keys())
-    model_sd = model.state_dict()
-    used_src = set()
-    seen_ptr = set()
-    matched_tensors = []
-    new_tensors = []
+    src_keys = set(src.keys()) if hasattr(src, "keys") else set(src.keys())
+    used_src = _used_src if _used_src is not None else set()
+    seen_ptr = _seen_ptr if _seen_ptr is not None else set()
+    matched_tensors = _matched if _matched is not None else []
+    new_tensors = _new if _new is not None else []
+
+    def try_copy(param, candidates, ck, label):
+        found_key = None
+        for cand in candidates:
+            if cand in src_keys and tuple(src[cand].shape) == tuple(param.shape):
+                found_key = cand
+                break
+        ptr = param.data_ptr()
+        if ptr in seen_ptr:
+            if found_key:
+                used_src.add(found_key)
+            return
+        seen_ptr.add(ptr)
+        if found_key is not None:
+            param.data.copy_(src[found_key].to(dtype=param.dtype, device=param.device))
+            used_src.add(found_key)
+            matched_tensors.append({"key": found_key, "target": label, "shape": list(param.shape), "numel": param.numel()})
+        else:
+            new_tensors.append({"key": label, "shape": list(param.shape), "numel": param.numel()})
 
     with torch.no_grad():
         for nid in model.exec_order:
@@ -1303,63 +1633,32 @@ def inherit_weights(model: GraphModel, source, mode="origin", dtype=torch.float1
             key = model.id_to_key[nid]
             cprefix = model.canonical_map[nid]
             mod = model.mods[key]
-            src_prefix = cprefix
+            if t == "loop_block":
+                # 递归继承循环体内部层（共享权重只遍历 body，独立权重遍历 bodies 中每个子模型）
+                nets = [mod.body] if mod.share else list(mod.bodies)
+                for net in nets:
+                    if net is not None:
+                        inherit_weights(net, source=src, mode=mode, dtype=dtype, _used_src=used_src, _seen_ptr=seen_ptr, _matched=matched_tensors, _new=new_tensors)
+                continue
             if t == "transformer_block":
-                if mode == "origin" and p.get("origin_layer_id") not in (None, ""):
-                    src_prefix = f"model.layers.{int(p['origin_layer_id'])}"
-                else:
-                    src_prefix = f"model.layers.{model._exec_block_index(nid)}"
+                src_prefix = f"model.layers.{int(p['origin_layer_id'])}" if (mode == "origin" and p.get("origin_layer_id") not in (None, "")) else f"model.layers.{model._exec_block_index(nid)}"
+            else:
+                src_prefix = cprefix
             for pname, param in mod.named_parameters(recurse=True):
-                ptr = param.data_ptr()
-                ck = f"{cprefix}.{pname}"
-                sk = f"{src_prefix}.{pname}"
-                native_name = f"mods.{key}.{pname}"
                 variants = _inner_key_variants(t == "transformer_block", pname)
-                candidates = [f"{src_prefix}.{vp}" for vp in variants] + [ck, native_name]
-                found_key = None
-                for cand in candidates:
-                    if cand in src_keys and tuple(src[cand].shape) == tuple(param.shape):
-                        found_key = cand
-                        break
-                if ptr in seen_ptr:
-                    used_src.add(found_key) if found_key else None
-                    continue
-                seen_ptr.add(ptr)
-                if found_key is not None:
-                    param.data.copy_(src[found_key].to(dtype=param.dtype, device=param.device))
-                    used_src.add(found_key)
-                    matched_tensors.append({"key": sk, "target": ck, "shape": list(param.shape), "numel": param.numel()})
-                else:
-                    new_tensors.append({"key": ck, "shape": list(param.shape), "numel": param.numel()})
+                candidates = [f"{src_prefix}.{vp}" for vp in variants] + [f"{cprefix}.{pname}", f"mods.{key}.{pname}"]
+                try_copy(param, candidates, f"{cprefix}.{pname}", f"{cprefix}.{pname}")
 
         for fk, fmod in model.fusions.items():
             cprefix = model.fusion_cmap[fk]
             for pname, param in fmod.named_parameters(recurse=True):
-                ptr = param.data_ptr()
                 ck = f"{cprefix}.{pname}"
-                candidates = [ck, f"fusions.{fk}.{pname}"]
-                found_key = None
-                for cand in candidates:
-                    if cand in src_keys and tuple(src[cand].shape) == tuple(param.shape):
-                        found_key = cand
-                        break
-                if ptr in seen_ptr:
-                    if found_key:
-                        used_src.add(found_key)
-                    continue
-                seen_ptr.add(ptr)
-                if found_key is not None:
-                    param.data.copy_(src[found_key].to(dtype=param.dtype, device=param.device))
-                    used_src.add(found_key)
-                    matched_tensors.append({"key": found_key, "target": ck, "shape": list(param.shape), "numel": param.numel()})
-                else:
-                    new_tensors.append({"key": ck, "shape": list(param.shape), "numel": param.numel()})
-    matched_numel = sum(x["numel"] for x in matched_tensors)
-    total_numel = sum(p.numel() for p in model.parameters())
+                try_copy(param, [ck, f"fusions.{fk}.{pname}"], ck, ck)
+
     if isinstance(src, WeightsReader):
         total_src_numel = sum(src.numel_of(k) for k in src_keys)
     else:
-        total_src_numel = sum(src[k].numel() for k in src_keys)
+        total_src_numel = sum(src[k].numel() for k in src_keys) if src_keys else 0
     skipped_src = [k for k in sorted(src_keys) if k not in used_src]
     return {
         "mode": mode,
@@ -1369,7 +1668,7 @@ def inherit_weights(model: GraphModel, source, mode="origin", dtype=torch.float1
         "matched_param_ratio": round(matched_numel / total_numel, 6) if total_numel else 0.0,
         "matched_params": matched_numel,
         "total_model_params": total_numel,
-        "matched_params_in_source_ratio": round(sum(x["numel"] for x in matched_tensors) / total_src_numel, 6) if total_src_numel else 0.0,
+        "matched_params_in_source_ratio": round(min(total_src_numel, sum(x["numel"] for x in matched_tensors)) / total_src_numel, 6) if total_src_numel else 0.0,
         "new_list": new_tensors[:80],
         "new_list_total": len(new_tensors),
         "skipped_source_sample": skipped_src[:40],

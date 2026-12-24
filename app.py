@@ -22,6 +22,7 @@ import torch
 from flask import Flask, jsonify, request, send_file, send_from_directory
 
 from codegen import export_project, generate_model_py
+from en_specs import get_specs_en
 from graph_schema import DEFAULT_GLOBALS, NODE_SPECS, analyze_graph
 from presets import V5_PRE_PATH, V5_SFT_PATH, build_from_checkpoint, find_tokenizer_dir, get_presets, graph_from_hf_config
 from runtime_model import GraphModel, inherit_weights, load_checkpoint_mmap, save_model_weights
@@ -160,6 +161,24 @@ def make_scaled_graph(graph, cap_hidden=128, cap_vocab=2048):
                 p["proj_hidden"] = 64
             if p.get("projector_out") not in (None, ""):
                 p["projector_out"] = f(p["projector_out"])
+        elif t == "matrix_block":
+            if p.get("out_dim") not in (None, ""):
+                p["out_dim"] = f(p["out_dim"])
+            if p.get("inner_dim") not in (None, ""):
+                p["inner_dim"] = max(16, min(int(p["inner_dim"]), 128))
+        elif t == "loop_in":
+            if p.get("dim") not in (None, ""):
+                p["dim"] = f(p["dim"])
+        elif t == "timestep_embed":
+            if p.get("out_dim") not in (None, ""):
+                p["out_dim"] = f(p["out_dim"])
+            if p.get("mlp_hidden") not in (None, ""):
+                p["mlp_hidden"] = max(16, min(int(p["mlp_hidden"]), 128))
+        elif t == "noise_pred_head":
+            if p.get("out_channels") not in (None, ""):
+                p["out_channels"] = max(8, min(int(p["out_channels"]), 64))
+        elif t == "input_latent":
+            p["latent_channels"] = max(8, min(int(p.get("latent_channels") or 64), 64))
         elif t == "lm_head":
             if p.get("vocab_size") not in (None, ""):
                 p["vocab_size"] = max(64, min(int(p["vocab_size"]), cap_vocab))
@@ -168,6 +187,14 @@ def make_scaled_graph(graph, cap_hidden=128, cap_vocab=2048):
         elif t == "motion_bridge":
             p["bridge_dim"] = min(int(p.get("bridge_dim") or 64), 64)
 
+    for n in g2.get("nodes", []):
+        if n.get("type") == "loop_block" and isinstance(n.get("params", {}).get("inner_graph"), dict):
+            ig = n["params"]["inner_graph"]
+            ig.setdefault("globals", {})
+            ig["globals"] = dict(g2["globals"], **ig["globals"])
+            ig["globals"]["hidden_size"] = g2["globals"]["hidden_size"]
+            sub = make_scaled_graph({"globals": ig["globals"], "nodes": ig.get("nodes", []), "edges": ig.get("edges", [])}, cap_hidden, cap_vocab)
+            n["params"]["inner_graph"] = sub
     return g2
 
 
@@ -366,6 +393,7 @@ def meta():
     presets = get_presets()
     return jsonify({
         "specs": NODE_SPECS,
+        "specs_en": get_specs_en(),
         "default_globals": DEFAULT_GLOBALS,
         "presets": [{"id": p["id"], "name": p["name"], "desc": p["desc"]} for p in presets],
         "known_paths": {
@@ -478,14 +506,35 @@ def verify_api():
         v = max(8, min(v, min(emb_vocabs)))
     ids = torch.randint(0, max(8, v), (2, L))
 
-    out = sm(input_ids=ids, pixel_values=px, audio_mel=mel, labels=ids)
-    loss_val = float(out["loss"].detach()) if out["loss"] is not None else None
+    an_sc = analyze_graph(scaled)
+    has_lat = any(n["type"] == "input_latent" for n in scaled["nodes"])
+    has_te = any(n["type"] == "timestep_embed" for n in scaled["nodes"])
+    lat = None
+    ts_in = None
+    if has_lat:
+        lat_nid = next(nid for nid in an_sc["order"] if scaled["nodes"] and any(x["id"] == nid for x in scaled["nodes"]) and next(x for x in scaled["nodes"] if x["id"] == nid)["type"] == "input_latent")
+        lmeta = an_sc["nodes"][lat_nid]["outputs"].get("out", {})
+        c_lat = int(lmeta.get("dim") or 32)
+        l_seq = int(lmeta.get("seq") or min(L, 24))
+        lat = torch.randn(2, max(2, min(l_seq, 32)), max(2, c_lat))
+    if has_te:
+        ts_in = torch.full((2,), 500.0)
+
+    out = sm(input_ids=ids, pixel_values=px, audio_mel=mel, latents=lat, timesteps=ts_in, labels=ids)
+    diff_loss_val = None
+    out_diff = None
+    if out.get("noise_pred") is not None:
+        noise_t = torch.randn_like(out["noise_pred"].detach())
+        out_diff = sm(input_ids=ids, pixel_values=px, audio_mel=mel, latents=lat, timesteps=ts_in, noise_target=noise_t, labels=None)
+        if out_diff.get("diffusion_loss") is not None:
+            diff_loss_val = float(out_diff["diffusion_loss"].detach())
+    loss_val = float(out["loss"].detach()) if out["loss"] is not None else (float(out_diff["loss"].detach()) if out_diff and out_diff.get("loss") is not None else None)
     ce_val = float(out["ce_loss"].detach()) if out["ce_loss"] is not None else None
     aux_val = float(out["aux_loss"].detach()) if out["aux_loss"] is not None else None
     mtp_val = float(out["mtp_loss"].detach()) if out["mtp_loss"] is not None else None
     logits_shape = list(out["logits"].shape) if out["logits"] is not None else None
 
-    loss_for_bwd = out["loss"]
+    loss_for_bwd = out["loss"] if out["loss"] is not None else (out_diff["loss"] if out_diff is not None else None)
     if loss_for_bwd is None:
         # 没有 lm_head 时用动作/辅助输出构造伪损失验证梯度链路
         terms = []
@@ -562,7 +611,7 @@ def verify_api():
             "audio_input_shape": list(mel.shape) if mel is not None else None,
             "logits_shape": logits_shape,
             "expected_text_seq": text_logits_shape[1] if text_logits_shape else None,
-            "loss": loss_val, "ce_loss": ce_val, "aux_loss": aux_val, "mtp_loss": mtp_val,
+            "loss": loss_val, "ce_loss": ce_val, "aux_loss": aux_val, "mtp_loss": mtp_val, "diffusion_loss": diff_loss_val,
             "bwd_ok": bwd_ok, "grad_params": grads_count,
             "text_only_ok": text_only_ok, "text_only_logits_shape": text_logits_shape, "text_only_error": text_err,
         },
@@ -1035,6 +1084,78 @@ def generate_text_api():
 
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"job_id": jid})
+
+
+@app.route("/api/run_sampler", methods=["POST"])
+def run_sampler_api():
+    """快速在 CPU 缩尺模型上实跑扩散解掩码循环或 DDIM 潜变量去噪循环，返回过程轨迹摘要。"""
+    data = request.get_json(force=True, silent=True) or {}
+    graph = data.get("graph")
+    if not graph:
+        return jsonify({"error": "缺少 graph"}), 400
+    an = analyze_graph(graph)
+    if an["error_count"] > 0:
+        return jsonify({"error": "图中有错误，请先修复: " + an["issues"][0]["message"]}), 400
+    has_np = any(n["type"] == "noise_pred_head" for n in graph["nodes"])
+    has_lat = any(n["type"] == "input_latent" for n in graph["nodes"])
+    try:
+        scaled = make_scaled_graph(graph, cap_hidden=128, cap_vocab=2048)
+        sm = GraphModel(scaled).eval()
+        if has_np or has_lat:
+            an_sc = analyze_graph(scaled)
+            lat_nid = next(nid for nid, nd in an_sc["nodes"].items() if nd.get("outputs", {}).get("out", {}).get("kind") == "latent")
+            lm = an_sc["nodes"][lat_nid]["outputs"]["out"]
+            c_lat = int(lm.get("dim") or 32)
+            l_seq = 12
+            steps = 6
+            # 跑完整 sample_latents 同时记录轨迹：内联等价步进记录噪声范数
+            z = torch.randn(1, l_seq, c_lat)
+            ts = torch.linspace(1000, 0, steps + 1)
+            norms = [round(float(z.norm()), 4)]
+            for i in range(steps):
+                ab_t = sm._cos_alpha_bar(ts[i])
+                ab_prev = sm._cos_alpha_bar(ts[i + 1])
+                tb = torch.full((1,), float(ts[i].item()))
+                with torch.no_grad():
+                    eps = sm.forward(latents=z, timesteps=tb)["noise_pred"]
+                x0 = (z - torch.sqrt(1.0 - ab_t) * eps) / torch.sqrt(ab_t)
+                z = torch.sqrt(ab_prev) * x0 + torch.sqrt(1.0 - ab_prev) * eps
+                norms.append(round(float(z.norm()), 4))
+            return jsonify({
+                "ok": True, "sampler": "sample_latents (DDIM eta=0)", "shape": [1, l_seq, c_lat],
+                "steps": steps, "norm_trajectory": norms, "final_mean": round(float(z.mean()), 4),
+                "note": "当前为等拓扑缩尺随机初始化模型演示，展示迭代去噪循环本身畅通；接入训练后权重需用训练好的 checkpoint 测试真实效果。",
+            })
+        else:
+            v = int(scaled["globals"].get("vocab_size", 2048))
+            mask_id = v - 1
+            prompt = torch.randint(0, max(8, v - 2), (1, 5))
+            trace_mask = []
+            cur = torch.cat([prompt, torch.full((1, 10), mask_id, dtype=torch.long)], dim=1)
+            steps = 5
+            with torch.no_grad():
+                for st in range(steps):
+                    trace_mask.append(int((cur[:, 5:] == mask_id).sum().item()))
+                    logits = sm(input_ids=cur)["logits"][:, 5:15, :]
+                    probs = torch.softmax(logits, dim=-1)
+                    conf, ch = torch.max(probs, dim=-1)
+                    is_m = cur[:, 5:] == mask_id
+                    conf = torch.where(is_m, conf, torch.full_like(conf, -1.0))
+                    k = max(1, math.ceil(int(is_m.sum().item()) / (steps - st)))
+                    top = torch.topk(conf.reshape(-1), k=min(k, conf.numel())).indices
+                    mf = torch.zeros_like(conf.reshape(-1), dtype=torch.bool)
+                    mf[top] = True
+                    m2 = mf.view(1, 10) & is_m
+                    resp = torch.where(m2, ch, cur[:, 5:])
+                    cur = torch.cat([cur[:, :5], resp], dim=1)
+            trace_mask.append(int((cur[:, 5:] == mask_id).sum().item()))
+            return jsonify({
+                "ok": True, "sampler": "generate_diffusion (迭代解掩码)", "final_shape": list(cur.shape),
+                "mask_count_trace": trace_mask, "sampled_response_tokens": cur[0, 5:].tolist(),
+                "note": "迭代解掩码步进轨迹（每步剩余 mask 数量递减到 0）。当前为缩尺随机初始化演示；正式模型请在提示词后拼接 mask token 生成。",
+            })
+    except Exception as e:
+        return jsonify({"error": f"{type(e).__name__}: {e}"}), 200
 
 
 if __name__ == "__main__":

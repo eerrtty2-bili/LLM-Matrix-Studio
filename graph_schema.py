@@ -37,6 +37,7 @@ MULTI_INPUT_PORTS = {
     ("transformer_block", "hidden"),
     ("transformer_block", "ctx"),
     ("linear_proj", "in"),
+    ("matrix_block", "hidden"),
     ("cross_attn_adapter", "hidden"),
     ("cross_attn_adapter", "context"),
 }
@@ -80,6 +81,9 @@ NODE_SPECS = {
         "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
         "params": [
             {"key": "ffn_type", "label": "FFN 类型", "type": "select", "options": FFN_OPTIONS, "default": "moe"},
+            {"key": "mask_mode", "label": "注意力掩码 (扩散/BERT 选双向)", "type": "select", "default": "causal", "options": [{"value": "causal", "label": "因果单向 Causal (LLM 默认)"}, {"value": "bidirectional", "label": "双向全注意力 Bidirectional (扩散LM/DiT)"}]},
+            {"key": "block_style", "label": "块内连接方式 (串行 / 并行残差)", "type": "select", "default": "serial", "options": [{"value": "serial", "label": "串行残差 (标准 Transformer)"}, {"value": "parallel", "label": "并行残差 (Attn 与 FFN 并联, PaLM 风格)"}]},
+            {"key": "norm_pos", "label": "Norm 位置 (Pre / Post)", "type": "select", "default": "pre", "options": [{"value": "pre", "label": "Pre-Norm 前置归一化 (主流)"}, {"value": "post", "label": "Post-Norm 后置归一化 (原版 GPT)"}]},
             {"key": "fusion_mode", "label": "多路输入融合方式 (hidden 接多根线时)", "type": "select", "options": FUSION_MODE_OPTIONS, "default": "sum"},
             {"key": "hidden_size", "label": "隐藏维度 D", "type": "number", "nullable": True, "default": None, "hint": "留空跟随全局；需与输入一致"},
             {"key": "intermediate_size", "label": "Dense 中间维", "type": "number", "nullable": True, "default": None, "hint": "dense 模式，留空跟随全局"},
@@ -385,6 +389,134 @@ NODE_SPECS.update({
 })
 
 
+
+# 中层块、循环块接口与扩散专用积木
+NODE_SPECS.update({
+    "matrix_block": {
+        "label": "矩阵权重块 (宽度可调 Linear/SwiGLU)",
+        "category": "backbone", "color": "#60a5fa",
+        "desc": "中层矩阵块：Linear→激活→Linear 或 SwiGLU 三矩阵（gate/up/down）。可独立设输入/中间/输出宽度与残差连接，hidden 端口支持多线并联。",
+        "inputs": [{"id": "hidden", "label": "hidden (可接多条入线)", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [
+            {"key": "mode", "label": "矩阵结构模式", "type": "select", "default": "mlp", "options": [
+                {"value": "mlp", "label": "两层矩阵 MLP: Linear→Act→Linear"},
+                {"value": "gated", "label": "门控三矩阵 SwiGLU: gate/up→相乘→down"},
+            ]},
+            {"key": "out_dim", "label": "输出宽度 D_out (留空=输入宽)", "type": "number", "nullable": True, "default": None},
+            {"key": "inner_dim", "label": "中间宽度 D_mid (留空=按膨胀比)", "type": "number", "nullable": True, "default": None},
+            {"key": "expand_ratio", "label": "膨胀比 (inner_dim 留空时生效)", "type": "number", "step": 0.5, "default": 2.0},
+            {"key": "act", "label": "激活函数", "type": "select", "default": "silu", "options": [
+                {"value": "silu", "label": "SiLU"}, {"value": "gelu", "label": "GELU"},
+                {"value": "relu", "label": "ReLU"}, {"value": "tanh", "label": "Tanh"},
+            ]},
+            {"key": "residual", "label": "残差连接 (宽度不同时自动投影)", "type": "boolean", "default": True},
+            {"key": "pre_norm", "label": "块前 RMSNorm", "type": "boolean", "default": True},
+            {"key": "dropout", "label": "Dropout", "type": "number", "step": 0.05, "default": 0.0},
+            {"key": "fusion_mode", "label": "多路输入融合方式", "type": "select", "options": FUSION_MODE_OPTIONS, "default": "sum"},
+        ],
+    },
+    "loop_in": {
+        "label": "循环体输入接口 (loop_in)", "category": "backbone", "color": "#f59e0b",
+        "desc": "循环迭代体内部入口：接收每次迭代传入的 hidden 张量。",
+        "inputs": [], "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [{"key": "dim", "label": "接口维度", "type": "number", "nullable": True, "default": None}],
+    },
+    "loop_out": {
+        "label": "循环体输出接口 (loop_out)", "category": "backbone", "color": "#f59e0b",
+        "desc": "循环迭代体内部出口：每次迭代的输出由此传给下一次迭代。",
+        "inputs": [{"id": "hidden", "label": "hidden", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}], "params": [],
+    },
+    "loop_block": {
+        "label": "循环迭代块 (Looped Block · LoopLM 式)",
+        "category": "backbone", "color": "#f59e0b",
+        "desc": "把内部一段子图循环执行 T 次：可共享同一组权重（Universal Transformer / LoopLM 式）或每步独立权重；可叠加步序正弦编码。外部只画一条前向连线。",
+        "inputs": [{"id": "hidden", "label": "hidden", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [
+            {"key": "loop_count", "label": "循环迭代次数 T", "type": "number", "default": 4},
+            {"key": "share_weights", "label": "共享权重循环 (同一子模块跑 T 次)", "type": "boolean", "default": True},
+            {"key": "add_step_embed", "label": "加步序位置编码 (共享权重时推荐)", "type": "boolean", "default": True},
+        ],
+    },
+    "input_latent": {
+        "label": "输入源 · 连续潜变量/噪声 z_t", "category": "input", "color": "#38bdf8",
+        "desc": "扩散/连续序列模型的输入噪声 latent z_t（默认取 forward(latents=...)）。",
+        "inputs": [{"id": "in", "label": "z_t (可选, 默认 latents)", "side": "left", "required": False}],
+        "outputs": [{"id": "out", "label": "z_t", "side": "bottom"}],
+        "params": [{"key": "latent_channels", "label": "潜变量通道数 C", "type": "number", "default": 64}],
+    },
+    "timestep_embed": {
+        "label": "时间步/条件嵌入 (t → 条件向量)",
+        "category": "input", "color": "#c084fc",
+        "desc": "把扩散步 t 或循环步 idx 编码为正弦特征再过两层 MLP 输出 [B, 1, D]，可经残差相加或表达式广播注入主干。",
+        "inputs": [], "outputs": [{"id": "out", "label": "cond_vec", "side": "bottom"}],
+        "params": [
+            {"key": "out_dim", "label": "输出条件维度 D (留空=全局)", "type": "number", "nullable": True, "default": None},
+            {"key": "mlp_hidden", "label": "MLP 隐藏宽 (留空=输出维度)", "type": "number", "nullable": True, "default": None},
+            {"key": "use_loop_step", "label": "使用循环步序号 (在循环块内按第几步编码)", "type": "boolean", "default": False},
+        ],
+    },
+    "noise_pred_head": {
+        "label": "噪声预测头 (扩散 ε 预测)",
+        "category": "head", "color": "#f472b6",
+        "desc": "把隐藏状态映射回噪声/潜变量通道维，forward 传入 noise_target 时自动计算 MSE 去噪损失。配合 input_latent + 双向注意力 + timestep_embed。",
+        "inputs": [{"id": "hidden", "label": "hidden", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "noise_pred", "side": "bottom"}],
+        "params": [{"key": "out_channels", "label": "输出噪声通道数 (留空=输入维)", "type": "number", "nullable": True, "default": None}],
+    },
+})
+
+
+def matrix_block_dims(params, m_in_dim, g):
+    d_in = int(m_in_dim or g.get("hidden_size") or 512)
+    d_out = num(params.get("out_dim"), 0) if params.get("out_dim") not in (None, "") else d_in
+    if params.get("inner_dim") not in (None, ""):
+        d_mid = num(params.get("inner_dim"), 0)
+    else:
+        ratio = flt(params.get("expand_ratio"), 2.0)
+        d_mid = max(1, int(round(d_in * ratio)))
+    return d_in, d_mid, max(1, d_out)
+
+
+def matrix_block_params(params, m_in_dim, g):
+    d_in, d_mid, d_out = matrix_block_dims(params, m_in_dim, g)
+    mode = params.get("mode") or "mlp"
+    pre_norm = params.get("pre_norm") is not False
+    residual = params.get("residual") is not False
+    norm_p = d_in if pre_norm else 0
+    if mode == "gated":
+        body_p = 2 * d_in * d_mid + d_mid * d_out
+    else:
+        body_p = d_in * d_mid + d_mid * d_out
+    skip_p = (d_in * d_out) if (residual and d_in != d_out) else 0
+    return norm_p + body_p + skip_p
+
+
+def timestep_params(params, g):
+    d = num(pval(params, "out_dim", g, g["hidden_size"]), g["hidden_size"])
+    h = num(params.get("mlp_hidden"), 0) if params.get("mlp_hidden") not in (None, "") else d
+    return (128 * h + h) + (h * d + d)
+
+
+def default_loop_inner_graph(d=None):
+    dd = d or 512
+    ig = {
+        "name": "默认循环体",
+        "globals": dict(DEFAULT_GLOBALS, hidden_size=dd),
+        "nodes": [
+            {"id": "_in", "type": "loop_in", "name": "循环输入", "x": 500, "y": 0, "params": {"dim": dd}},
+            {"id": "body_blk", "type": "transformer_block", "name": "循环体主干层", "x": 500, "y": 140, "params": dict(default_params("transformer_block"), ffn_type="dense", hidden_size=None, origin_layer_id=0, use_qk_norm=False, swiglu_clamp=False)},
+            {"id": "_out", "type": "loop_out", "name": "循环输出", "x": 500, "y": 300, "params": {}},
+        ],
+        "edges": [
+            {"id": "li_1", "source": "_in", "sourcePort": "out", "target": "body_blk", "targetPort": "hidden"},
+            {"id": "li_2", "source": "body_blk", "sourcePort": "out", "target": "_out", "targetPort": "hidden"},
+        ],
+    }
+    return ig
+
 def default_globals(overrides=None):
     g = dict(DEFAULT_GLOBALS)
     if overrides:
@@ -406,6 +538,8 @@ def create_node(node_type, node_id, x=0, y=0, name=None, params=None, g=None):
     p = default_params(node_type, g)
     if params:
         p.update(params)
+    if node_type == "loop_block" and not p.get("inner_graph"):
+        p["inner_graph"] = default_loop_inner_graph(None)
     spec = NODE_SPECS[node_type]
     return {
         "id": node_id,
@@ -575,7 +709,7 @@ def meta(kind, dim, seq=None, modality="text", prefix_len=0, suffix_len=0, label
 def meta_shape_str(m):
     if not m:
         return "?"
-    if m.get("label") and m.get("kind") in ("ids", "image", "mel"):
+    if m.get("label") and m.get("kind") in ("ids", "image", "mel", "latent", "noise") or (m.get("label") and str(m["label"]).startswith("[B, 1,")):
         return m["label"]
     if m["kind"] == "vector":
         return f"[B, {m['dim']}]"
@@ -989,8 +1123,8 @@ def analyze_graph(graph):
                         proj_params = linear_params(mb["dim"], ma["dim"], False)
                     else:
                         issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"残差相加维度不同：a={ma['dim']}, b={mb['dim']}（可勾选自动投影或先加线性投影）"})
-                if ma.get("seq") and mb.get("seq") and ma["seq"] != mb["seq"]:
-                    issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"残差相加序列长度不同：a={ma['seq']}, b={mb['seq']}（交叉/前缀特征请用交叉注意力或 Token 拼接注入）"})
+                if ma.get("seq") and mb.get("seq") and ma["seq"] not in (1,) and mb["seq"] not in (1,) and ma["seq"] != mb["seq"]:
+                    issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"残差相加序列长度不同：a={ma['seq']}, b={mb['seq']}（条件向量 [B,1,D] 可广播；交叉特征请用交叉注意力）"})
             ns.update(params_total=proj_params, params_trainable=proj_params, active_params=proj_params)
             da = ma["dim"] if ma else (mb["dim"] if mb else 0)
             out_meta[nid]["out"] = meta("hidden", da, ma["seq"] if ma else None, ma["modality"] if ma and mb and ma["modality"] == mb["modality"] else "mixed", ma["prefix_len"] if ma else 0, ma["suffix_len"] if ma else 0)
@@ -1141,6 +1275,67 @@ def analyze_graph(graph):
             else:
                 out_meta[nid]["out"] = meta("hidden", 64)
             ns.update(params_total=0, params_trainable=0, active_params=0)
+        elif t == "matrix_block":
+            m_in = first_in(nid, "hidden")
+            d_in = m_in["dim"] if m_in else num(g["hidden_size"])
+            d_in, d_mid, d_out = matrix_block_dims(p, d_in, g)
+            fusion_p = add_fusion_plan(nid, "hidden", "mix", p.get("fusion_mode") or "sum", target_dim=d_in)
+            pt = matrix_block_params(p, m_in["dim"] if m_in else d_in, g) + fusion_p
+            ns.update(params_total=pt, params_trainable=pt, active_params=pt, extra={"d_in": d_in, "d_mid": d_mid, "d_out": d_out})
+            out_meta[nid]["out"] = meta("hidden", d_out, m_in["seq"] if m_in else None, m_in["modality"] if m_in else "text", m_in["prefix_len"] if m_in else 0, m_in["suffix_len"] if m_in else 0)
+            # hidden 必需输入通用检查在下面统一处理
+        elif t == "loop_in":
+            d = num(p.get("dim"), 0) if p.get("dim") not in (None, "") else num(g["hidden_size"])
+            out_meta[nid]["out"] = meta("hidden", d, g["seq_len"], "text")
+            ns.update(params_total=0, params_trainable=0, active_params=0)
+        elif t == "loop_out":
+            m_in = first_in(nid, "hidden")
+            out_meta[nid]["out"] = m_in or meta("hidden", num(g["hidden_size"]))
+            ns.update(params_total=0, params_trainable=0, active_params=0)
+        elif t == "loop_block":
+            import copy as _copy
+            m_in = first_in(nid, "hidden")
+            d = m_in["dim"] if m_in else num(g["hidden_size"])
+            ig = _copy.deepcopy(p.get("inner_graph") or default_loop_inner_graph(d))
+            # 内层 loop_in 与跟随全局的隐藏维度对齐到外层输入宽度 d
+            ig.setdefault("globals", {})["hidden_size"] = d
+            for in_n in ig.get("nodes", []):
+                if in_n.get("type") == "loop_in":
+                    in_n.setdefault("params", {})["dim"] = d
+            if any(n.get("type") == "loop_block" for n in ig.get("nodes", [])):
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": "循环体内部暂不支持再嵌套循环块（可改用 share_weights=False 多层串联）"})
+            inner_an = analyze_graph(ig)
+            for iss in inner_an["issues"]:
+                if iss["level"] == "error":
+                    issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"循环体内部错误：{iss['message']}"})
+            inner_p = inner_an["stats"]["total_params"]
+            T = max(1, min(num(p.get("loop_count"), 4), 128))
+            share = p.get("share_weights") is not False
+            step_p = 1 if p.get("add_step_embed") is not False else 0
+            pt = inner_p * (1 if share else T) + step_p
+            act_p = (inner_an["stats"]["active_params"] or inner_p) * T + step_p
+            ns.update(params_total=pt, params_trainable=pt, active_params=act_p,
+                      extra={"T": T, "share_weights": share, "inner_params": inner_p})
+            out_meta[nid]["out"] = meta("hidden", d, m_in["seq"] if m_in else None, m_in["modality"] if m_in else "text", m_in["prefix_len"] if m_in else 0, m_in["suffix_len"] if m_in else 0)
+        elif t == "input_latent":
+            c = num(p.get("latent_channels"), 64)
+            out_meta[nid]["out"] = meta("latent", c, None, "context")
+            out_meta[nid]["out"]["label"] = f"[B, L, {c}] (z_t)"
+            ns.update(params_total=0, params_trainable=0, active_params=0)
+        elif t == "timestep_embed":
+            d = num(pval(p, "out_dim", g, g["hidden_size"]))
+            pt = timestep_params(p, g)
+            out_meta[nid]["out"] = meta("hidden", d, 1, "context", 0, 0)
+            out_meta[nid]["out"]["label"] = f"[B, 1, {d}] cond"
+            ns.update(params_total=pt, params_trainable=pt, active_params=pt)
+        elif t == "noise_pred_head":
+            mh = first_in(nid, "hidden")
+            d_in = mh["dim"] if mh else num(g["hidden_size"])
+            c_out = num(p.get("out_channels"), 0) if p.get("out_channels") not in (None, "") else d_in
+            pt = linear_params(d_in, c_out, True)
+            ns.update(params_total=pt, params_trainable=pt, active_params=0, extra={"out_channels": c_out})
+            out_meta[nid]["out"] = meta("noise", c_out, mh["seq"] if mh else None, "context", 0, 0)
+            out_meta[nid]["out"]["label"] = f"[B, L, {c_out}] ε"
         elif t == "mtp_head":
             mh = first_in(nid, "hidden")
             if mh is None:
@@ -1183,7 +1378,7 @@ def analyze_graph(graph):
     total_params = sum(node_stats[nid]["params_total"] for nid in node_stats)
     trainable_params = sum(node_stats[nid]["params_trainable"] for nid in node_stats)
     frozen_params = total_params - trainable_params
-    active_params = sum(node_stats[nid]["active_params"] for nid in node_stats if nodes[nid]["type"] in ("transformer_block", "rms_norm", "layer_norm", "cross_attn_adapter", "merge_add", "linear_proj", "conv1d_seq", "expr_node", "binary_op"))
+    active_params = sum(node_stats[nid]["active_params"] for nid in node_stats if nodes[nid]["type"] in ("transformer_block", "matrix_block", "loop_block", "rms_norm", "layer_norm", "cross_attn_adapter", "merge_add", "linear_proj", "conv1d_seq", "expr_node", "binary_op"))
 
     edge_info = {}
     for eid, e in edges.items():

@@ -19,6 +19,7 @@
     <div class="top-group preset-group">
       <select id="preset-select" title="选择预设架构"></select>
       <button id="btn-load-preset" class="btn">载入预设</button>
+      <button id="btn-block-builder" class="btn btn-accent" title="用现成 Transformer / 矩阵权重块 / 循环块快速搭中层架构并调宽度规模">块生成器</button>
       <button id="btn-new-from-scratch" class="btn" title="从零新建空白画布或最小可运行骨架">+ 从零新建</button>
       <button id="btn-import-json-design" class="btn" title="打开本地 .json 图设计文件（也可把 .json 拖进画布）">导入设计</button>
       <button id="btn-snapshots" class="btn" title="本地命名设计版本快照">快照</button>
@@ -38,6 +39,7 @@
       <button id="btn-ckpt-top" class="btn btn-gold" title="把当前页面设计的模型直接生成权重 .pth Checkpoint（可继承 V5 或随机初始化）">导出权重 .pth</button>
       <button id="btn-export-top" class="btn btn-green" title="导出模型 Python 定义与训练脚本工程">导出代码工程</button>
       <button id="btn-toggle-right" class="btn icon-only" title="展开/收起右侧 属性与验证 面板">▤</button>
+      <button id="btn-lang-toggle" class="btn" title="Switch language / 切换语言">EN</button>
     </div>
   </header>
 
@@ -93,7 +95,11 @@
       <!-- 多选浮动操作条 -->
       <div id="sel-bar" class="sel-bar hidden">
         <span id="sel-count" class="sel-count">已选 0 项</span>
-        <button id="btn-sel-chain" class="mini-btn" title="按拓扑顺序把选中节点依次串联">串联选中</button>
+        <label class="rep-label" title="把选中层的隐藏宽度统一改为该值（矩阵块改输出宽）">宽 D <input id="batch-width" type="number" placeholder="宽度" /></label>
+        <button id="btn-sel-width" class="mini-btn">改宽</button>
+        <button id="btn-sel-tpl" class="mini-btn" title="把选中的子图封装成左侧「我的块模板」一键复用">存为模板</button>
+        <button id="btn-sel-loop" class="mini-btn" title="把选中子图打包成一个循环块（内部可设置共享权重迭代 T 次）">打包循环体</button>
+        <button id="btn-sel-chain" class="mini-btn" title="按拓扑顺序把选中节点依次串联">串联</button>
         <label class="rep-label" title="含原段在内一共生成多少份（沿竖直方向排布并首尾相连）">总份数 <input id="rep-total" type="number" value="3" min="1" max="64" /></label>
         <button id="btn-sel-dup" class="mini-btn primary-mini" title="复制选中子图并首尾串联（新层 origin_layer_id 置空）">复制并串联</button>
         <button id="btn-sel-del" class="mini-btn danger-mini">删除选中</button>
@@ -186,6 +192,44 @@
         <div class="hint-text">保存时会同时生成同名 <code>.graph.json</code> 拓扑文件：记录你自定义的跨层跳连、并联融合与外挂结构。下次在「从权重导入」里选择该 .pth，即可 100% 还原整张图。</div>
         <button id="btn-ckpt-run" class="btn btn-gold full-width">生成并写出权重 Checkpoint</button>
         <div id="ckpt-result"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 块快速生成器模态框 -->
+  <div id="modal-builder" class="modal-mask hidden">
+    <div class="modal-card help-card">
+      <div class="modal-head">
+        <span>块快速生成器 · 选中层块，调宽度规模与连接方式</span>
+        <button class="icon-btn" data-close-modal="modal-builder">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="builder-grid">
+          <div class="param-field"><label>块原型</label><select id="bd-arch">
+            <option value="transformer">现成 Transformer 块 (Dense / MoE / Hash-MoE)</option>
+            <option value="matrix">矩阵权重块 (Linear / SwiGLU 门控，宽度可调)</option>
+            <option value="attention">纯自注意力子层 (仅 Attention 无 FFN)</option>
+            <option value="loop">循环迭代块 (内部 1 个 Transformer 层循环 T 次)</option>
+            <option value="diffusion_latent">潜变量扩散去噪骨架 (z_t + t 条件 + 双向层 + 噪声头)</option>
+          </select></div>
+          <div class="param-field"><label>隐藏宽度 D (hidden_size)</label><input id="bd-hidden" type="number" value="512" /></div>
+          <div class="param-field"><label>中间宽度 inner_dim (矩阵块中间层宽)</label><input id="bd-inner" type="number" value="1024" /></div>
+          <div class="param-field"><label>FFN 类型 (Transformer / 循环体)</label><select id="bd-ffn">
+            <option value="moe">MoE</option><option value="dense" selected>Dense</option><option value="hash_moe">Hash-MoE</option><option value="none">纯注意力 (无 FFN)</option>
+          </select></div>
+          <div class="param-field"><label>专家数 E / top_k (MoE 时)</label><div style="display:flex;gap:6px"><input id="bd-e" type="number" value="8" style="width:50%" /><input id="bd-k" type="number" value="2" style="width:50%" /></div></div>
+          <div class="param-field"><label>矩阵块模式 (matrix)</label><select id="bd-mmode"><option value="mlp">MLP (Linear→Act→Linear)</option><option value="gated">SwiGLU (gate/up/down)</option></select></div>
+          <div class="param-field"><label>头数 Q / KV 头数</label><div style="display:flex;gap:6px"><input id="bd-heads" type="number" value="8" style="width:50%" /><input id="bd-kvh" type="number" value="4" style="width:50%" /></div></div>
+          <div class="param-field"><label>注意力掩码 (扩散/双向选第二项)</label><select id="bd-mask"><option value="causal">因果 Causal</option><option value="bidirectional">双向 Bidirectional</option></select></div>
+          <div class="param-field"><label>块内连接 (串行 / 并行残差)</label><select id="bd-bstyle"><option value="serial">串行 Serial</option><option value="parallel">并行 Parallel</option></select></div>
+          <div class="param-field"><label>Norm 位置</label><select id="bd-norm"><option value="pre">Pre-Norm</option><option value="post">Post-Norm</option></select></div>
+          <div class="param-field" id="bd-loop-row" style="display:none"><label>循环次数 T / 共享权重</label><div style="display:flex;gap:6px;align-items:center"><input id="bd-loops" type="number" value="4" style="width:55%" /><label style="margin:0;font-size:11px"><input type="checkbox" id="bd-share" checked /> 共享权重</label></div></div>
+          <div class="param-field"><label>批量生成块数 count</label><input id="bd-count" type="number" value="4" min="1" max="64" /></div>
+          <div class="param-field"><label>继承源层起始 origin_layer_id (留空=新层)</label><input id="bd-origin" type="number" placeholder="留空则全部为新层" /></div>
+          <div class="param-field"><label>生成后放置方式</label><select id="bd-place"><option value="chain">自动接入当前主干末端</option><option value="place_only">只摆放出来，手动自由连线</option></select></div>
+        </div>
+        <button id="btn-bd-run" class="btn btn-accent full-width">生成块并排版</button>
+        <div class="hint-text">提示：选「matrix」时调整 D 与 inner_dim 就能直接得到不同宽度规模的矩阵变换层；选「diffusion_latent」会自动搭好一条 z_t 输入 → 时间条件 → 双向层 ×count → 噪声预测头的完整去噪链，放在画布新区域，不影响现有主干。</div>
       </div>
     </div>
   </div>
@@ -305,6 +349,7 @@
 
   <div id="toasts" class="toasts"></div>
 
+  <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
