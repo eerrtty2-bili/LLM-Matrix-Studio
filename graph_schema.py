@@ -1,8 +1,12 @@
 """节点规格、端口定义、形状推导、参数量/显存估算与图校验（纯 Python，无重型依赖）。"""
 from __future__ import annotations
 
+import ast
 import math
 from collections import deque
+
+import torch
+import torch.nn.functional as F
 
 DEFAULT_GLOBALS = {
     "hidden_size": 1536,
@@ -48,6 +52,7 @@ FFN_OPTIONS = [
     {"value": "moe", "label": "MoE 混合专家 (可学习路由)"},
     {"value": "hash_moe", "label": "Hash MoE (token_id 确定性哈希路由)"},
     {"value": "dense", "label": "Dense 稠密 FFN (SwiGLU)"},
+    {"value": "none", "label": "纯自注意力层 (仅 Attention，无 FFN)"},
 ]
 
 NODE_SPECS = {
@@ -260,6 +265,126 @@ NODE_SPECS = {
 }
 
 
+
+NODE_SPECS.update({
+    "src_ids": {
+        "label": "输入源 · Token IDs",
+        "category": "input", "color": "#38bdf8",
+        "desc": "显式表示模型原始输入 input_ids [B, L] (int64)。可连到 Embedding 的 ids 端口。",
+        "inputs": [], "outputs": [{"id": "out", "label": "ids", "side": "bottom"}],
+        "params": [],
+    },
+    "src_image": {
+        "label": "输入源 · 图像张量",
+        "category": "input", "color": "#a78bfa",
+        "desc": "显式表示模型原始输入 pixel_values [B, C, H, W]，可连到视觉编码器的 pixels 端口。",
+        "inputs": [], "outputs": [{"id": "out", "label": "pixels", "side": "bottom"}],
+        "params": [
+            {"key": "channels", "label": "通道数 C", "type": "number", "default": 3},
+            {"key": "img_h", "label": "参考高度 H", "type": "number", "default": 224},
+        ],
+    },
+    "src_audio": {
+        "label": "输入源 · 音频 Mel",
+        "category": "input", "color": "#fbbf24",
+        "desc": "显式表示模型原始输入 audio_mel [B, n_mels, T]，可连到音频编码器的 mel 端口。",
+        "inputs": [], "outputs": [{"id": "out", "label": "mel", "side": "bottom"}],
+        "params": [
+            {"key": "n_mels", "label": "梅尔维数 n_mels", "type": "number", "default": 80},
+        ],
+    },
+    "layer_norm": {
+        "label": "LayerNorm 归一化",
+        "category": "transform", "color": "#94a3b8",
+        "desc": "标准 LayerNorm（含 weight 与 bias，参数 2×D）。与 RMSNorm 互补，适合从零拼自己的层。",
+        "inputs": [{"id": "in", "label": "in", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [
+            {"key": "dim", "label": "维度 (留空=输入维度)", "type": "number", "nullable": True, "default": None},
+            {"key": "eps", "label": "eps", "type": "number", "step": 1e-6, "nullable": True, "default": None},
+        ],
+    },
+    "activation": {
+        "label": "激活函数 Activation",
+        "category": "transform", "color": "#818cf8",
+        "desc": "对张量做逐元素激活或 softmax。0 参数，不改变维度。",
+        "inputs": [{"id": "in", "label": "in", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [
+            {"key": "act", "label": "激活类型", "type": "select", "default": "silu", "options": [
+                {"value": "silu", "label": "SiLU / Swish"}, {"value": "gelu", "label": "GELU"},
+                {"value": "relu", "label": "ReLU"}, {"value": "tanh", "label": "Tanh"},
+                {"value": "sigmoid", "label": "Sigmoid"}, {"value": "softmax", "label": "Softmax"},
+            ]},
+            {"key": "softmax_dim", "label": "Softmax 维度轴 (act=softmax 时)", "type": "number", "default": -1},
+        ],
+    },
+    "dropout": {
+        "label": "Dropout 正则",
+        "category": "transform", "color": "#64748b",
+        "desc": "训练态随机丢弃，推理态自动关闭。0 参数。",
+        "inputs": [{"id": "in", "label": "in", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [{"key": "p", "label": "丢弃概率 p", "type": "number", "step": 0.05, "default": 0.1}],
+    },
+    "conv1d_seq": {
+        "label": "时序卷积 Conv1D",
+        "category": "transform", "color": "#2dd4bf",
+        "desc": "沿序列维做 1D 卷积（自动对称补零保持长度=ceil(L/stride)），可搭 TCN / 卷积混合块 / 自定义块。",
+        "inputs": [{"id": "in", "label": "in", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [
+            {"key": "out_dim", "label": "输出通道数 (留空=输入维度)", "type": "number", "nullable": True, "default": None},
+            {"key": "kernel_size", "label": "卷积核大小 k", "type": "number", "default": 3},
+            {"key": "stride", "label": "步长 stride (1=不变长, 2=减半)", "type": "number", "default": 1},
+            {"key": "dilation", "label": "膨胀率 dilation", "type": "number", "default": 1},
+            {"key": "bias", "label": "使用偏置 bias", "type": "boolean", "default": True},
+            {"key": "activation", "label": "卷积后激活", "type": "select", "default": "silu", "options": [
+                {"value": "silu", "label": "SiLU"}, {"value": "gelu", "label": "GELU"},
+                {"value": "relu", "label": "ReLU"}, {"value": "tanh", "label": "Tanh"}, {"value": "none", "label": "无"},
+            ]},
+        ],
+    },
+    "binary_op": {
+        "label": "二元运算 / 矩阵乘",
+        "category": "fusion", "color": "#4ade80",
+        "desc": "两路张量做 add / mul / sub / matmul（矩阵乘默认转置 b 的最后两维，可直接算 Q·Kᵀ）。形状由真实张量试算推导。",
+        "inputs": [
+            {"id": "a", "label": "a (左操作数)", "side": "top", "required": True},
+            {"id": "b", "label": "b (右操作数)", "side": "left", "required": True},
+        ],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [
+            {"key": "op", "label": "运算类型", "type": "select", "default": "mul", "options": [
+                {"value": "mul", "label": "逐元素相乘 a * b (门控常用)"},
+                {"value": "add", "label": "逐元素相加 a + b"},
+                {"value": "sub", "label": "相减 a - b"},
+                {"value": "matmul", "label": "矩阵乘 a @ b (注意最后两维)"},
+                {"value": "div", "label": "相除 a / b"},
+            ]},
+            {"key": "transpose_b", "label": "matmul 时转置 b 最后两维 (Q·Kᵀ 推荐)", "type": "boolean", "default": True},
+        ],
+    },
+    "expr_node": {
+        "label": "自定义张量表达式 (图形化编程)",
+        "category": "fusion", "color": "#e879f9",
+        "desc": "用 Python 张量表达式自由组合 a/b/c 与系数 p0..p2。例: a + p0 * torch.tanh(b)；支持 cat/matmul/einsum/slice 等白名单算子。",
+        "inputs": [
+            {"id": "a", "label": "a (x 别名, 主输入)", "side": "top", "required": True},
+            {"id": "b", "label": "b (y 别名, 可选支路)", "side": "left", "required": False},
+            {"id": "c", "label": "c (可选第3路)", "side": "left", "required": False},
+        ],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [
+            {"key": "expr", "label": "张量表达式", "type": "text", "default": "a", "hint": "示例: a + p0 * b · a * torch.sigmoid(b) · torch.cat([a, b], dim=-1) · x + p0 * torch.tanh(y)（b/c 需连线后使用）"},
+            {"key": "p0", "label": "标量系数 p0", "type": "number", "step": 0.05, "default": 0.0},
+            {"key": "p1", "label": "标量系数 p1", "type": "number", "step": 0.05, "default": 0.0},
+            {"key": "p2", "label": "标量系数 p2", "type": "number", "step": 0.05, "default": 0.0},
+        ],
+    },
+})
+
+
 def default_globals(overrides=None):
     g = dict(DEFAULT_GLOBALS)
     if overrides:
@@ -374,10 +499,13 @@ def transformer_params_calc(params, g, ctx_dim=None):
     attn = linear_params(d, h * hd) + 2 * linear_params(d, kvh * hd) + linear_params(h * hd, d)
     if bp["use_qk_norm"]:
         attn += 2 * hd
-    norms = 2 * d
+    norms = d if bp["ffn_type"] == "none" else 2 * d
     expert_ffn = 3 * d * bp["mi"]
     shared_ffn = bp["ns"] * (3 * d * bp["si"])
-    if bp["ffn_type"] == "dense":
+    if bp["ffn_type"] == "none":
+        mlp_total = 0
+        mlp_active = 0
+    elif bp["ffn_type"] == "dense":
         mlp_total = 3 * d * bp["inter"]
         mlp_active = mlp_total
     elif bp["ffn_type"] == "hash_moe":
@@ -447,6 +575,12 @@ def meta(kind, dim, seq=None, modality="text", prefix_len=0, suffix_len=0, label
 def meta_shape_str(m):
     if not m:
         return "?"
+    if m.get("label") and m.get("kind") in ("ids", "image", "mel"):
+        return m["label"]
+    if m["kind"] == "vector":
+        return f"[B, {m['dim']}]"
+    if m["kind"] == "ids":
+        return "[B, L] (ids)"
     if m["kind"] == "logits":
         return f"[B, L_text, {m['dim']}]"
     if m["kind"] == "motion":
@@ -454,6 +588,186 @@ def meta_shape_str(m):
     seq = m.get("seq")
     seq_s = str(seq) if seq else "L"
     return f"[B, {seq_s}, {m['dim']}]"
+
+
+
+# ---------- 安全张量表达式 AST 白名单与试算形状推导 ----------
+_TORCH_FUNCS = {
+    "sin", "cos", "tan", "tanh", "sigmoid", "exp", "log", "log1p", "sqrt", "rsqrt", "abs",
+    "floor", "ceil", "round", "sign", "neg", "clamp", "cat", "concat", "stack", "matmul", "bmm",
+    "einsum", "where", "minimum", "maximum", "mean", "sum", "pow", "square", "softmax",
+    "log_softmax", "gelu", "silu", "relu", "leaky_relu", "prelu", "hardtanh", "norm", "flatten",
+    "unsqueeze", "squeeze", "transpose", "permute", "reshape", "zeros_like", "ones_like", "roll", "chunk", "flip",
+}
+_F_FUNCS = {"gelu", "silu", "relu", "leaky_relu", "tanh", "sigmoid", "softmax", "log_softmax", "interpolate", "pad", "normalize", "dropout", "linear"}
+_TENSOR_METHODS = {
+    "view", "reshape", "transpose", "permute", "unsqueeze", "squeeze", "flatten", "contiguous",
+    "mean", "sum", "norm", "float", "half", "bfloat16", "t", "clone", "expand", "repeat", "roll", "abs", "pow", "sqrt", "rsqrt", "exp",
+}
+_ALLOWED_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.MatMult)
+_ALLOWED_UNARY = (ast.UAdd, ast.USub)
+_ALLOWED_CMP = (ast.Lt, ast.Gt, ast.LtE, ast.GtE, ast.Eq, ast.NotEq)
+_BARE_FUNCS = {
+    "sin": torch.sin, "cos": torch.cos, "tan": torch.tan, "tanh": torch.tanh, "sigmoid": torch.sigmoid,
+    "exp": torch.exp, "sqrt": torch.sqrt, "rsqrt": torch.rsqrt, "abs": torch.abs, "softmax": torch.softmax,
+    "gelu": F.gelu, "silu": F.silu, "relu": F.relu, "clamp": torch.clamp, "cat": torch.cat, "stack": torch.stack,
+    "matmul": torch.matmul, "einsum": torch.einsum, "where": torch.where, "minimum": torch.minimum, "maximum": torch.maximum,
+}
+_EXPR_CACHE = {}
+
+
+def compile_tensor_expr(expr_str):
+    expr_str = (expr_str or "a").strip()
+    if not expr_str:
+        raise ValueError("表达式不能为空（例如写 a）")
+    if expr_str in _EXPR_CACHE:
+        return _EXPR_CACHE[expr_str]
+    tree = ast.parse(expr_str, mode="eval")
+
+    def check(node):
+        if isinstance(node, ast.Expression):
+            return check(node.body)
+        if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, _ALLOWED_BINOPS):
+                raise ValueError(f"不支持的运算符: {type(node.op).__name__}")
+            check(node.left); check(node.right)
+        elif isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, _ALLOWED_UNARY):
+                raise ValueError(f"不支持的一元运算符: {type(node.op).__name__}")
+            check(node.operand)
+        elif isinstance(node, ast.Compare):
+            if not all(isinstance(op, _ALLOWED_CMP) for op in node.ops):
+                raise ValueError("比较运算符仅支持 <, >, <=, >=, ==, !=")
+            check(node.left)
+            for c in node.comparators:
+                check(c)
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("_"):
+                raise ValueError("变量名不允许以 _ 开头")
+            allowed_names = set(["a", "b", "c", "x", "y", "p0", "p1", "p2", "torch", "F", "math"]) | set(_BARE_FUNCS.keys())
+            if node.id not in allowed_names:
+                raise ValueError(f"未识别的名字 '{node.id}'（可用输入 a/b/c、别名 x/y、系数 p0..p2、torch/F/math）")
+        elif isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                if len(node.value) > 200 or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,->._ " for ch in node.value):
+                    raise ValueError("字符串常量仅允许用于 einsum 等简短下标描述")
+            elif not isinstance(node.value, (int, float, bool, type(None), type(Ellipsis))):
+                raise ValueError(f"不支持的常量类型: {type(node.value).__name__}")
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for e in node.elts:
+                check(e)
+        elif isinstance(node, ast.Slice):
+            if node.lower: check(node.lower)
+            if node.upper: check(node.upper)
+            if node.step: check(node.step)
+        elif isinstance(node, ast.Subscript):
+            check(node.value)
+            check(node.slice)
+        elif isinstance(node, ast.Attribute):
+            attr = node.attr
+            if attr.startswith("_"):
+                raise ValueError(f"不允许访问私有/特殊属性: {attr}")
+            if isinstance(node.value, ast.Name) and node.value.id == "torch":
+                if attr not in _TORCH_FUNCS:
+                    raise ValueError(f"torch.{attr} 不在允许算子列表中")
+            elif isinstance(node.value, ast.Name) and node.value.id == "F":
+                if attr not in _F_FUNCS:
+                    raise ValueError(f"F.{attr} 不在允许算子列表中")
+            elif isinstance(node.value, ast.Name) and node.value.id == "math":
+                if attr not in ("pi", "e", "sqrt", "exp", "log", "sin", "cos"):
+                    raise ValueError(f"math.{attr} 不在允许列表中")
+            else:
+                if attr not in _TENSOR_METHODS:
+                    raise ValueError(f"不允许的张量方法 .{attr}()")
+                check(node.value)
+        elif isinstance(node, ast.Call):
+            # 函数名必须先通过 check（检查白名单），禁止在任意对象上乱调
+            if isinstance(node.func, ast.Name) and node.func.id not in _BARE_FUNCS:
+                raise ValueError(f"不允许直接调用函数 {node.func.id}()")
+            if isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if isinstance(node.func.value, ast.Name) and node.func.value.id in ("torch", "F"):
+                    check(node.func.value)
+                    if node.func.value.id == "torch" and attr not in _TORCH_FUNCS:
+                        raise ValueError(f"torch.{attr} 不在允许算子列表中")
+                    if node.func.value.id == "F" and attr not in _F_FUNCS:
+                        raise ValueError(f"F.{attr} 不在允许算子列表中")
+                elif attr in _TENSOR_METHODS:
+                    check(node.func.value)
+                else:
+                    raise ValueError(f"不允许的方法调用 .{attr}()")
+            else:
+                raise ValueError("仅支持调用白名单函数或张量方法")
+            for arg in node.args:
+                check(arg)
+            for kw in node.keywords:
+                if kw.arg is None or kw.arg.startswith("_"):
+                    raise ValueError("关键字参数名不合法")
+                check(kw.value)
+        else:
+            raise ValueError(f"表达式含不支持的结构: {type(node).__name__}（禁止导入/循环/赋值/函数定义，只用张量运算）")
+
+    check(tree)
+    code_obj = compile(tree, "<tensor_expr>", "eval")
+
+    def runner(a, b=None, c=None, p0=0.0, p1=0.0, p2=0.0):
+        ns = {
+            "__builtins__": {},
+            "a": a, "x": a, "p0": float(p0), "p1": float(p1), "p2": float(p2),
+            "torch": torch, "F": F, "math": math,
+        }
+        if b is not None:
+            ns["b"] = b
+            ns["y"] = b
+        if c is not None:
+            ns["c"] = c
+        full_ns = dict(_BARE_FUNCS)
+        full_ns.update(ns)
+        return eval(code_obj, full_ns, {})
+
+    _EXPR_CACHE[expr_str] = runner
+    return runner
+
+
+def run_binary_op(op, a, b, transpose_b=True):
+    if a is None or b is None:
+        return None
+    if op == "add":
+        return a + b
+    if op == "sub":
+        return a - b
+    if op == "div":
+        return a / b
+    if op == "matmul":
+        bb = b.transpose(-2, -1) if transpose_b else b
+        return torch.matmul(a, bb)
+    return a * b
+
+
+def _probe_tensor(m, fallback_dim, seq_override=None):
+    d = max(1, min(int(m["dim"] or fallback_dim or 8), 65536)) if m else int(fallback_dim or 8)
+    seq_m = m.get("seq") if m else None
+    sq = int(seq_override) if seq_override else max(2, min(int(seq_m) if seq_m else 4, 8))
+    return torch.randn((1, max(1, sq), d), dtype=torch.float32)
+
+
+def probe_out_meta_from_tensor(out, ref_meta):
+    if not isinstance(out, torch.Tensor):
+        raise ValueError(f"输出不是张量（得到 {type(out).__name__}），请确保表达式返回单个张量")
+    sh = tuple(out.shape)
+    if len(sh) == 3:
+        keep_meta = ref_meta is not None
+        plen = int(ref_meta.get("prefix_len", 0)) if keep_meta else 0
+        slen = int(ref_meta.get("suffix_len", 0)) if keep_meta else 0
+        return meta("hidden", sh[-1], None, ref_meta.get("modality", "text") if keep_meta else "mixed", plen, slen)
+    if len(sh) == 2:
+        return meta("vector", sh[-1], None, "control", 0, 0)
+    if len(sh) == 4:
+        mm = meta("context", sh[-1], sh[2], "mixed", 0, 0)
+        mm["label"] = f"[B, {sh[1]}, L, {sh[-1]}]"
+        mm["kind"] = "hidden4d"
+        return mm
+    raise ValueError(f"暂不支持 {len(sh)} 维输出形状 {sh}（建议通过 squeeze/flatten 保持 3 维 [B,L,D]）")
 
 
 def analyze_graph(graph):
@@ -734,6 +1048,99 @@ def analyze_graph(graph):
                 out_seq = max(1, sq - mh["prefix_len"] - mh["suffix_len"])
             out_meta[nid]["logits"] = meta("logits", v, out_seq, "text", 0, 0)
             ns["extra"] = {"out_seq": out_seq}
+        elif t in ("src_ids", "src_image", "src_audio"):
+            if t == "src_ids":
+                mm = meta("ids", 1, g["seq_len"], "text")
+                mm["label"] = "[B, L] (ids)"
+            elif t == "src_image":
+                ch = num(p.get("channels"), 3)
+                mm = meta("image", ch, num(p.get("img_h"), 224), "vision")
+                mm["label"] = f"[B, {ch}, H, W]"
+            else:
+                nm = num(p.get("n_mels"), 80)
+                mm = meta("mel", nm, None, "audio")
+                mm["label"] = f"[B, {nm}, T]"
+            out_meta[nid]["out"] = mm
+            ns.update(params_total=0, params_trainable=0, active_params=0)
+        elif t == "layer_norm":
+            m_in = first_in(nid, "in")
+            d = num(p.get("dim"), 0) if p.get("dim") not in (None, "") else (m_in["dim"] if m_in else 0)
+            if m_in is None:
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": "LayerNorm 输入 in 未连接"})
+            elif m_in["dim"] != d:
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"LayerNorm 设定维度 {d} 与输入维度 {m_in['dim']} 不一致"})
+            pt = 2 * max(d, 0)
+            ns.update(params_total=pt, params_trainable=pt, active_params=pt)
+            out_meta[nid]["out"] = meta("hidden", d, m_in["seq"] if m_in else None, m_in["modality"] if m_in else "text", m_in["prefix_len"] if m_in else 0, m_in["suffix_len"] if m_in else 0)
+        elif t in ("activation", "dropout"):
+            m_in = first_in(nid, "in")
+            if m_in is None:
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"{t} 输入 in 未连接"})
+            ns.update(params_total=0, params_trainable=0, active_params=0)
+            out_meta[nid]["out"] = dict(m_in) if m_in else meta("hidden", 0)
+        elif t == "conv1d_seq":
+            m_in = first_in(nid, "in")
+            if m_in is None:
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": "Conv1D 输入 in 未连接"})
+            in_c = m_in["dim"] if m_in else 1
+            out_c = num(p.get("out_dim"), 0) if p.get("out_dim") not in (None, "") else in_c
+            k = num(p.get("kernel_size"), 3)
+            stride = num(p.get("stride"), 1)
+            dil = num(p.get("dilation"), 1)
+            if k < 1 or stride < 1 or dil < 1 or out_c < 1:
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": "Conv1D 的通道数、卷积核、步长、膨胀率均需 ≥ 1"})
+                k, stride, dil, out_c = max(k, 1), max(stride, 1), max(dil, 1), max(out_c, 1)
+            bias = bool(p.get("bias", True))
+            pt = linear_params(in_c * k, out_c, False) + (out_c if bias else 0)
+            # 上式等价 out_c*in_c*k + bias*out_c，直接用显式公式避免误解：
+            pt = out_c * in_c * k + (out_c if bias else 0)
+            ns.update(params_total=pt, params_trainable=pt, active_params=pt)
+            sq_in = m_in["seq"] if m_in else None
+            sq_out = (sq_in + stride - 1) // stride if isinstance(sq_in, int) and stride > 1 else (sq_in if stride == 1 else None)
+            plen = m_in["prefix_len"] if (m_in and stride == 1) else 0
+            slen = m_in["suffix_len"] if (m_in and stride == 1) else 0
+            out_meta[nid]["out"] = meta("hidden", out_c, sq_out, m_in["modality"] if m_in else "text", plen, slen)
+        elif t == "binary_op":
+            ma, mb = first_in(nid, "a"), first_in(nid, "b")
+            if ma is None or mb is None:
+                for pn, mm in (("a", ma), ("b", mb)):
+                    if mm is None:
+                        issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"二元运算输入 {pn} 未连接"})
+            if ma is not None and mb is not None:
+                try:
+                    sq_ref = max(2, min(int(ma.get("seq") or 4), 8))
+                    ta, tb = _probe_tensor(ma, 8, sq_ref), _probe_tensor(mb, 8, sq_ref)
+                    out_t = run_binary_op(p.get("op") or "mul", ta, tb, bool(p.get("transpose_b", True)))
+                    out_meta[nid]["out"] = probe_out_meta_from_tensor(out_t, ma)
+                except Exception as e:
+                    issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"二元运算形状不匹配：{str(e).splitlines()[0][:120]}"})
+                    out_meta[nid]["out"] = meta("hidden", ma["dim"], ma["seq"], ma["modality"])
+            else:
+                out_meta[nid]["out"] = meta("hidden", (ma or mb or {}).get("dim", 64) if (ma or mb) else 64)
+            ns.update(params_total=0, params_trainable=0, active_params=0)
+        elif t == "expr_node":
+            ma, mb, mc = first_in(nid, "a"), first_in(nid, "b"), first_in(nid, "c")
+            if ma is None:
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": "自定义表达式主输入 a 未连接"})
+            ex_str = str(p.get("expr") or "a")
+            if ma is not None:
+                try:
+                    runner = compile_tensor_expr(ex_str)
+                    sq_ref = max(2, min(int(ma.get("seq") or 4), 8))
+                    ta = _probe_tensor(ma, 8, sq_ref)
+                    tb = _probe_tensor(mb, ma["dim"], sq_ref) if mb is not None else None
+                    tc = _probe_tensor(mc, ma["dim"], sq_ref) if mc is not None else None
+                    out_t = runner(ta, tb, tc, flt(p.get("p0"), 0.0), flt(p.get("p1"), 0.0), flt(p.get("p2"), 0.0))
+                    out_meta[nid]["out"] = probe_out_meta_from_tensor(out_t, ma)
+                except Exception as e:
+                    msg = str(e).splitlines()[0][:120]
+                    if isinstance(e, NameError):
+                        msg = f"表达式引用了未连接的输入变量（请先连线 b / c 端口）: {e.name if hasattr(e, 'name') else msg}"
+                    issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": f"表达式运行失败: {msg}"})
+                    out_meta[nid]["out"] = meta("hidden", ma["dim"], ma["seq"], ma["modality"])
+            else:
+                out_meta[nid]["out"] = meta("hidden", 64)
+            ns.update(params_total=0, params_trainable=0, active_params=0)
         elif t == "mtp_head":
             mh = first_in(nid, "hidden")
             if mh is None:
@@ -776,7 +1183,7 @@ def analyze_graph(graph):
     total_params = sum(node_stats[nid]["params_total"] for nid in node_stats)
     trainable_params = sum(node_stats[nid]["params_trainable"] for nid in node_stats)
     frozen_params = total_params - trainable_params
-    active_params = sum(node_stats[nid]["active_params"] for nid in node_stats if nodes[nid]["type"] in ("transformer_block", "rms_norm", "cross_attn_adapter", "merge_add", "linear_proj"))
+    active_params = sum(node_stats[nid]["active_params"] for nid in node_stats if nodes[nid]["type"] in ("transformer_block", "rms_norm", "layer_norm", "cross_attn_adapter", "merge_add", "linear_proj", "conv1d_seq", "expr_node", "binary_op"))
 
     edge_info = {}
     for eid, e in edges.items():

@@ -128,8 +128,9 @@ def make_scaled_graph(graph, cap_hidden=128, cap_vocab=2048):
             d_eff = p.get("hidden_size") or g["hidden_size"]
             ch_orig = int(p.get("ctx_heads") or 8)
             p["ctx_heads"] = max([c for c in (4, 2, 1) if c <= ch_orig and d_eff % c == 0] or [1])
-        elif t == "linear_proj":
-            p["out_dim"] = f(p.get("out_dim", 128))
+        elif t in ("linear_proj", "conv1d_seq"):
+            if t == "linear_proj" or p.get("out_dim") not in (None, ""):
+                p["out_dim"] = f(p.get("out_dim", 128))
         elif t == "rms_norm":
             if p.get("dim") not in (None, ""):
                 p["dim"] = f(p["dim"])
@@ -447,21 +448,35 @@ def verify_api():
     L = max(8, min(int(g2.get("seq_len", 24) or 24), 32))
     if L > 24:
         L = 24
-    ids = torch.randint(0, max(8, v), (2, L))
+    ids = None
 
-    has_vis = any(n["type"] == "vision_encoder" for n in scaled["nodes"])
-    has_aud = any(n["type"] == "audio_encoder" for n in scaled["nodes"])
+    has_vis = any(n["type"] in ("vision_encoder", "src_image") for n in scaled["nodes"])
+    has_aud = any(n["type"] in ("audio_encoder", "src_audio") for n in scaled["nodes"])
     px = None
     mel = None
     if has_vis:
-        vn = next(n for n in scaled["nodes"] if n["type"] == "vision_encoder")
-        img = int((vn.get("params") or {}).get("img_size") or 32)
-        px = torch.randn(2, 3, img, img)
+        vn = next(n for n in scaled["nodes"] if n["type"] in ("vision_encoder", "src_image"))
+        vp = vn.get("params") or {}
+        img = int(vp.get("img_size") or vp.get("img_h") or 32)
+        img = max(16, min(img, 64))
+        ch = int(vp.get("channels") or 3)
+        px = torch.randn(2, ch, img, img)
     if has_aud:
-        an_node = next(n for n in scaled["nodes"] if n["type"] == "audio_encoder")
+        an_node = next(n for n in scaled["nodes"] if n["type"] in ("audio_encoder", "src_audio"))
         nm = int((an_node.get("params") or {}).get("n_mels") or 80)
         frames = int((an_node.get("params") or {}).get("audio_frames") or 200)
+        frames = max(32, min(frames, 400))
         mel = torch.randn(2, nm, frames)
+
+    # token id 范围不超过图中所有嵌入表的最小词表
+    from graph_schema import pval
+    emb_vocabs = []
+    for n in scaled["nodes"]:
+        if n["type"] == "embed_tokens":
+            emb_vocabs.append(int(pval(n.get("params") or {}, "vocab_size", g2, v) or v))
+    if emb_vocabs:
+        v = max(8, min(v, min(emb_vocabs)))
+    ids = torch.randint(0, max(8, v), (2, L))
 
     out = sm(input_ids=ids, pixel_values=px, audio_mel=mel, labels=ids)
     loss_val = float(out["loss"].detach()) if out["loss"] is not None else None
@@ -884,6 +899,142 @@ def auto_layout_api():
             left_slot += 1
         nodes[nid]["x"], nodes[nid]["y"] = float(x), float(y)
     return jsonify({"graph": g2})
+
+
+def _load_tok_helper(tok_path):
+    p = Path(tok_path)
+    try:
+        from transformers import AutoTokenizer
+        if p.is_dir():
+            tok = AutoTokenizer.from_pretrained(str(p), trust_remote_code=True)
+            return {
+                "encode": lambda s: tok.encode(s, add_special_tokens=False),
+                "decode_new": lambda ids: tok.decode(ids, skip_special_tokens=True),
+                "decode_full": lambda ids: tok.decode(ids, skip_special_tokens=False),
+                "eos_id": int(tok.eos_token_id) if tok.eos_token_id is not None else 2,
+            }
+    except Exception:
+        pass
+    from tokenizers import Tokenizer
+    jf = p if p.is_file() else (p / "tokenizer.json")
+    raw = Tokenizer.from_file(str(jf))
+    eos_cands = [raw.token_to_id("<|im_end|>"), raw.token_to_id("</s>"), raw.token_to_id("<|endoftext|>")]
+    eos_id = next((i for i in eos_cands if i is not None), 2)
+    return {
+        "encode": lambda s: raw.encode(s).ids,
+        "decode_new": lambda ids: raw.decode(ids, skip_special_tokens=True),
+        "decode_full": lambda ids: raw.decode(ids, skip_special_tokens=False),
+        "eos_id": int(eos_id),
+    }
+
+
+@app.route("/api/generate_text", methods=["POST"])
+def generate_text_api():
+    data = request.get_json(force=True, silent=True) or {}
+    graph = data.get("graph")
+    if not graph:
+        return jsonify({"error": "缺少 graph"}), 400
+    an = analyze_graph(graph)
+    if an["error_count"] > 0:
+        return jsonify({"error": f"图中有 {an['error_count']} 处错误，请先修复：{an['issues'][0]['message']}"}), 400
+    ckpt = (data.get("checkpoint") or "").strip()
+    if ckpt and not Path(ckpt).exists():
+        return jsonify({"error": f"权重路径不存在: {ckpt}"}), 400
+    prompt = data.get("prompt") or "你好，请用一句话介绍一下你自己。"
+    max_new = max(1, min(int(data.get("max_new_tokens") or 24), 128))
+    temperature = float(data.get("temperature") if data.get("temperature") is not None else 0.8)
+    top_p = float(data.get("top_p") if data.get("top_p") is not None else 0.9)
+    chat_wrap = bool(data.get("chat_wrap", True))
+    layer_mode = data.get("mode") or "origin"
+    tok_override = (data.get("tokenizer") or "").strip()
+    vocab = int(graph.get("globals", {}).get("vocab_size", 64000) or 64000)
+    tok_path = tok_override or find_tokenizer_dir(vocab)
+    if not tok_path:
+        return jsonify({"error": "找不到匹配的 tokenizer，请在输入框里指定 tokenizer 目录或 tokenizer.json 路径"}), 400
+
+    jid = uuid.uuid4().hex[:12]
+    with JOBS_LOCK:
+        JOBS[jid] = {"id": jid, "status": "running", "stage": "准备生成任务", "progress": 3, "started": time.time()}
+
+    def _run():
+        model = None
+        try:
+            _set_job(jid, stage="加载 tokenizer", progress=8)
+            th = _load_tok_helper(tok_path)
+            full_prompt = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n" if chat_wrap else prompt
+            enc = th["encode"](full_prompt)
+            if not enc:
+                raise RuntimeError("提示词编码后 token 为空")
+
+            use_gpu = torch.cuda.is_available()
+            param_est = an["stats"]["total_params"] * 2
+            if use_gpu:
+                free_v, _ = torch.cuda.mem_get_info(0)
+                use_gpu = free_v > (param_est + 1.5 * 1024 ** 3)
+            device = "cuda" if use_gpu else "cpu"
+            dtype = torch.bfloat16 if device == "cuda" else torch.float32
+
+            _set_job(jid, stage=f"构建模型 ({device}, {dtype})", progress=15)
+            old_dt = torch.get_default_dtype()
+            torch.set_default_dtype(torch.float16 if device == "cuda" else torch.float32)
+            try:
+                model = GraphModel(graph)
+            finally:
+                torch.set_default_dtype(old_dt)
+
+            if ckpt:
+                _set_job(jid, stage="继承预训练权重 (mmap 只读)", progress=35)
+                rep = inherit_weights(model, ckpt, mode=layer_mode)
+            else:
+                rep = {"mode": "fresh_init", "matched_param_ratio": 0.0, "matched_params_in_source_ratio": 0.0}
+
+            _set_job(jid, stage=f"加载模型到 {device}", progress=65)
+            model = model.to(device=device, dtype=dtype)
+            ids_t = torch.tensor([enc], dtype=torch.long, device=device)
+
+            _set_job(jid, stage="正在自回归生成 token", progress=80)
+            t0 = time.time()
+            gen = model.generate(
+                ids_t, max_new_tokens=max_new, temperature=temperature, top_p=top_p,
+                do_sample=(temperature > 0), eos_token_id=th.get("eos_id", 2),
+            )
+            if device == "cuda":
+                torch.cuda.synchronize()
+            gen_sec = round(time.time() - t0, 3)
+            out_ids = gen[0].tolist()
+            new_ids = out_ids[len(enc):]
+            new_text = th["decode_new"](new_ids)
+            full_raw = th["decode_full"](out_ids)
+            result = {
+                "ok": True, "device": device, "dtype": str(dtype).replace("torch.", ""),
+                "prompt_used": full_prompt, "generated_text": new_text,
+                "new_token_count": len(new_ids), "new_token_ids": new_ids[:80],
+                "gen_seconds": gen_sec, "tok_per_sec": round(len(new_ids) / gen_sec, 1) if gen_sec > 0 else None,
+                "eos_token_id": th.get("eos_id"), "stopped_on_eos": bool(new_ids and new_ids[-1] == th.get("eos_id")),
+                "inherit_mode": rep.get("mode"),
+                "matched_param_ratio": rep.get("matched_param_ratio"),
+                "matched_params_in_source_ratio": rep.get("matched_params_in_source_ratio"),
+                "tokenizer": str(tok_path),
+                "note": "未继承权重（纯随机初始化），输出无意义属正常现象，仅证明生成链路畅通。" if not ckpt else ("本次为前向演示：交叉注意力/注入外挂若未输入图像/音频会自动走纯文本路径。生成完成后显存已释放。"),
+                "vram_released": True,
+            }
+            del model
+            model = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            _set_job(jid, status="done", stage="完成", progress=100, result=result)
+        except Exception as e:
+            traceback.print_exc()
+            if model is not None:
+                del model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            _set_job(jid, status="error", stage="失败", error=f"{type(e).__name__}: {e}")
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({"job_id": jid})
 
 
 if __name__ == "__main__":

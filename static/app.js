@@ -42,6 +42,11 @@
     moeBusy: {},
     ckpt: { srcMode: "inherit", source: "", out: "", layerMode: "origin", dtype: "fp16", overwrite: false },
     lastCkptResult: null,
+    selectedIds: new Set(),
+    snapshots: [],
+    genForm: { prompt: "你好，请用一句话介绍你自己。", ckpt: "", maxNew: 24, temp: 0.8, wrap: true, tok: "" },
+    genTimer: null,
+    lastGenResult: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -172,7 +177,8 @@
     window.addEventListener('resize', () => {
       clearTimeout(window._msResizeT);
       window._msResizeT = setTimeout(() => {
-        if (viewport.clientWidth < 290) { $('main-layout').classList.add('hide-left'); }
+        if (viewport.clientWidth < 380) { $('main-layout').classList.add('hide-left'); }
+        if (!state.userMovedPan) fitReadable();
       }, 200);
     });
     await refreshAll(true);
@@ -283,10 +289,11 @@
   }
 
   const PALETTE_GROUPS = [
-    { title: "主干与输入", types: ["embed_tokens", "transformer_block"] },
-    { title: "维度与归一化", types: ["linear_proj", "rms_norm"] },
+    { title: "主干与显式输入源", types: ["src_ids", "src_image", "src_audio", "embed_tokens", "transformer_block"] },
+    { title: "原子积木与表达式 (从零拼块)", types: ["layer_norm", "activation", "conv1d_seq", "linear_proj", "binary_op", "expr_node", "dropout"] },
+    { title: "归一化与维度", types: ["rms_norm"] },
     { title: "连接与融合方式", types: ["cross_attn_adapter", "token_concat_inject", "merge_add", "merge_concat"] },
-    { title: "视觉 / 音频外挂", types: ["vision_encoder", "audio_encoder"] },
+    { title: "视觉 / 音频编码塔", types: ["vision_encoder", "audio_encoder"] },
     { title: "输出与外挂头", types: ["lm_head", "mtp_head", "motion_bridge"] },
   ];
 
@@ -371,7 +378,7 @@
       const kvd = effParam(n, "num_key_value_heads", 8) * effParam(n, "head_dim", 96);
       const ffnW = ft === "dense" ? effParam(n, "intermediate_size", 4096) : effParam(n, "moe_intermediate_size", 2048);
       const maxW = Math.max(D, qd, ffnW);
-      const ftBadge = ft === "moe" ? "MoE" : ft === "hash_moe" ? "Hash-MoE" : "Dense";
+      const ftBadge = ft === "moe" ? "MoE" : ft === "hash_moe" ? "Hash-MoE" : ft === "none" ? "纯注意力" : "Dense";
       let badges = `<span class="nbadge cyan">${ftBadge}</span><span class="nbadge">D=${D}</span>`;
       if (ft === "moe") badges += `<span class="nbadge">${effParam(n, "num_experts", 8)}专家·top${effParam(n, "num_experts_per_tok", 2)}</span>`;
       else if (ft === "hash_moe") badges += `<span class="nbadge">${effParam(n, "num_experts", 8)}专家·哈希</span>`;
@@ -386,7 +393,7 @@
         body: `<div class="matrix-bars">
           ${barRow("Q", qd, maxW, "#38bdf8", qd)}
           ${barRow("KV", kvd, maxW, "#818cf8", kvd)}
-          ${barRow(ft === "dense" ? "FFN" : "专家I", ffnW, maxW, "#22d3ee", ffnW)}
+          ${ft !== "none" ? barRow(ft === "dense" ? "FFN" : "专家I", ffnW, maxW, "#22d3ee", ffnW) : '<div style="font-size:10px;color:#a78bfa;padding:2px 0">无 FFN (Attention-only 子层)</div>'}
         </div>`,
         shapeText,
       };
@@ -448,7 +455,25 @@
     if (n.type === "mtp_head") {
       return { badges: `<span class="nbadge green">MTP 辅助头</span>`, body: `额外预测 depth=${p.depth || 1} · 权重 ${p.loss_weight ?? 0.3}`, shapeText: `aux.mtp_logits` };
     }
-    return { badges: `<span class="nbadge">Norm</span>`, body: "RMS 归一化，不改变维度", shapeText };
+    if (n.type === "src_ids") return { badges: `<span class="nbadge cyan">原始输入</span>`, body: "模型输入 input_ids [B, L] (int64)", shapeText: "[B, L] (ids)" };
+    if (n.type === "src_image") return { badges: `<span class="nbadge violet">原始输入</span>`, body: "模型输入 pixel_values [B, C, H, W]", shapeText: `[B, ${p.channels || 3}, H, W]` };
+    if (n.type === "src_audio") return { badges: `<span class="nbadge amber">原始输入</span>`, body: "模型输入 audio_mel [B, n_mels, T]", shapeText: `[B, ${p.n_mels || 80}, T]` };
+    if (n.type === "layer_norm") return { badges: `<span class="nbadge">LayerNorm</span>`, body: `weight + bias (2D 参数)`, shapeText };
+    if (n.type === "activation") return { badges: `<span class="nbadge cyan">${esc((p.act || "silu").toUpperCase())}</span>`, body: "逐元素激活 / Softmax (0 参数)", shapeText };
+    if (n.type === "dropout") return { badges: `<span class="nbadge">Dropout</span>`, body: `训练时随机丢弃 p=${p.p ?? 0.1}`, shapeText };
+    if (n.type === "conv1d_seq") {
+      const od = p.out_dim || anNode?.outputs?.out?.dim || "?";
+      return { badges: `<span class="nbadge cyan">Conv1D</span>`, body: `核 k=${p.kernel_size || 3} · stride=${p.stride || 1} → ${od} 通道`, shapeText };
+    }
+    if (n.type === "binary_op") {
+      const opSym = { mul: "a × b", add: "a + b", sub: "a - b", div: "a ÷ b", matmul: p.transpose_b !== false ? "a @ bᵀ" : "a @ b" }[p.op || "mul"] || "a op b";
+      return { badges: `<span class="nbadge green">二元算子</span>`, body: `${opSym} · 输出维度 ${anNode?.outputs?.out?.dim || "?"}`, shapeText };
+    }
+    if (n.type === "expr_node") {
+      const ex = String(p.expr || "a");
+      return { badges: `<span class="nbadge violet">表达式</span>`, body: `<span class="mono" style="color:#f0abfc">${esc(ex.slice(0, 34))}${ex.length > 34 ? "…" : ""}</span>`, shapeText };
+    }
+    return { badges: `<span class="nbadge">RMSNorm</span>`, body: "RMS 归一化，不改变维度", shapeText };
   }
 
   function moeEff(n, key, def) {
@@ -602,7 +627,7 @@
       const execIdx = anNode?.exec_index;
       const isBlock = n.type === "transformer_block";
       const card = document.createElement("div");
-      card.className = "node-card" + (state.moeExpanded.has(n.id) ? " moe-open" : "") + (state.selectedNodeId === n.id ? " selected" : "") + (errs.length ? " has-error" : "");
+      card.className = "node-card" + (state.moeExpanded.has(n.id) ? " moe-open" : "") + (state.selectedNodeId === n.id ? " selected" : "") + (state.selectedIds.has(n.id) ? " multi-selected" : "") + (errs.length ? " has-error" : "");
       card.dataset.nid = n.id;
       card.style.left = n.x + "px";
       card.style.top = n.y + "px";
@@ -638,6 +663,8 @@
       state.nodeEls.set(n.id, card);
     }
     measurePorts();
+    updateSelBar();
+    updateEmptyHint();
   }
 
   function measurePorts() {
@@ -864,6 +891,7 @@
           <option value="moe" ${ft === "moe" ? "selected" : ""}>MoE</option>
           <option value="hash_moe" ${ft === "hash_moe" ? "selected" : ""}>Hash-MoE</option>
           <option value="dense" ${ft === "dense" ? "selected" : ""}>Dense</option>
+          <option value="none" ${ft === "none" ? "selected" : ""}>仅Attn</option>
         </select>
       </div>`;
     }).join("");
@@ -1125,6 +1153,8 @@
       } else if (f.type === "number") {
         const disp = val === null || val === undefined ? "" : val;
         formHtml += `<label>${esc(f.label)}</label><input type="number" data-pkey="${f.key}" step="${f.step || (String(f.label).includes("eps") ? 1e-6 : 1)}" value="${disp}" placeholder="${f.nullable ? "留空 = 跟随全局/自动" : ""}" />`;
+      } else if (f.key === "expr") {
+        formHtml += `<label>${esc(f.label)}</label><textarea class="expr-area" rows="3" data-pkey="${f.key}">${esc(val ?? "a")}</textarea>`;
       } else {
         formHtml += `<label>${esc(f.label)}</label><input type="text" data-pkey="${f.key}" value="${esc(val ?? "")}" />`;
       }
@@ -1637,6 +1667,8 @@
         <div id="mig-status-box"></div>
       </div>
 
+      ${renderGenCardHtml()}
+
       <div class="card">
         <div class="card-title">导出可独立运行的 PyTorch 工程</div>
         <div class="hint-text" style="margin-top:0">包含：<code>model_custom.py</code>（纯 torch 模型定义）、<code>model_graph.json</code>、<code>migrate_weights.py</code>、<code>train_custom.py</code>（含 Muon CPU 动量实现）、说明文档。导出后自动用子进程脱离工坊环境验证模型可加载。</div>
@@ -1906,6 +1938,376 @@
     </div>`;
   }
 
+  // ==================== 从零新建、导入与快照 ====================
+  function createMinimalLMGraph() {
+    const g = Object.assign({}, state.defaultGlobals, {
+      hidden_size: 512, vocab_size: 32000, seq_len: 1024,
+      num_attention_heads: 8, num_key_value_heads: 2, head_dim: 64,
+      n_shared_experts: 0, swiglu_clamp: false, intermediate_size: 1024,
+    });
+    const nodes = [
+      { id: "src_ids", type: "src_ids", name: "Token 输入 input_ids", x: 120, y: 40, params: {} },
+      { id: "emb", type: "embed_tokens", name: "词嵌入 Embedding", x: 460, y: 40, params: { hidden_size: null, vocab_size: null } },
+      { id: "lm", type: "lm_head", name: "LM 输出头", x: 460, y: 240, params: { vocab_size: null, tie_embeddings: true, strip_injected: true } },
+    ];
+    const edges = [
+      { id: "e_ids", source: "src_ids", sourcePort: "out", target: "emb", targetPort: "ids" },
+      { id: "e_emb_lm", source: "emb", sourcePort: "out", target: "lm", targetPort: "hidden" },
+    ];
+    return { name: "从零起步 · 最小可运行语言骨架", globals: g, nodes, edges };
+  }
+
+  function createAtomBlockGraph() {
+    const g = Object.assign({}, state.defaultGlobals, {
+      hidden_size: 256, vocab_size: 32000, seq_len: 1024, swiglu_clamp: false,
+      num_attention_heads: 8, num_key_value_heads: 2, head_dim: 32,
+    });
+    const nodes = [
+      { id: "src_ids", type: "src_ids", name: "Token 输入", x: 120, y: 20, params: {} },
+      { id: "emb", type: "embed_tokens", name: "词嵌入表 D=256", x: 440, y: 20, params: { hidden_size: 256, vocab_size: 32000 } },
+      { id: "ln", type: "layer_norm", name: "块前 LayerNorm", x: 440, y: 170, params: { dim: null, eps: null } },
+      { id: "v_lin", type: "linear_proj", name: "值投影 Linear", x: 200, y: 320, params: { out_dim: 256, bias: false } },
+      { id: "g_lin", type: "linear_proj", name: "门控分支 Linear", x: 640, y: 320, params: { out_dim: 256, bias: false } },
+      { id: "conv", type: "conv1d_seq", name: "时序卷积 k=5", x: 200, y: 480, params: { out_dim: 256, kernel_size: 5, stride: 1, dilation: 1, bias: true, activation: "silu" } },
+      { id: "gsig", type: "activation", name: "Sigmoid 门控", x: 640, y: 480, params: { act: "sigmoid", softmax_dim: -1 } },
+      { id: "mul", type: "binary_op", name: "门控相乘", x: 420, y: 640, params: { op: "mul", transpose_b: true } },
+      { id: "res", type: "expr_node", name: "残差融合 x+0.5·y", x: 440, y: 790, params: { expr: "a + p0 * b", p0: 0.5, p1: 0, p2: 0 } },
+      { id: "ln_out", type: "layer_norm", name: "输出 LayerNorm", x: 440, y: 940, params: { dim: null, eps: null } },
+      { id: "lm", type: "lm_head", name: "LM 输出头", x: 440, y: 1080, params: { vocab_size: 32000, tie_embeddings: false, strip_injected: true } },
+    ];
+    const E = (s, sp, t, tp, i) => ({ id: "e_" + i, source: s, sourcePort: sp, target: t, targetPort: tp });
+    const edges = [
+      E("src_ids", "out", "emb", "ids", 1), E("emb", "out", "ln", "in", 2),
+      E("ln", "out", "v_lin", "in", 3), E("ln", "out", "g_lin", "in", 4),
+      E("v_lin", "out", "conv", "in", 5), E("g_lin", "out", "gsig", "in", 6),
+      E("conv", "out", "mul", "a", 7), E("gsig", "out", "mul", "b", 8),
+      E("emb", "out", "res", "a", 9), E("mul", "out", "res", "b", 10),
+      E("res", "out", "ln_out", "in", 11), E("ln_out", "out", "lm", "hidden", 12),
+    ];
+    // 残差输入直接取 ln 前主干（emb），对应自定义非标准块
+    return { name: "从零纯积木 · 门控卷积混合块骨架", globals: g, nodes, edges };
+  }
+
+  async function loadNewGraph(g, label) {
+    if (!g || !Array.isArray(g.nodes)) { toast("设计文件格式不正确（缺少 nodes 数组）", "error"); return; }
+    snapshot();
+    const clean = JSON.parse(JSON.stringify(g));
+    clean.globals = Object.assign({}, state.defaultGlobals, clean.globals || {});
+    clean.edges = Array.isArray(clean.edges) ? clean.edges : [];
+    clean.nodes.forEach((n, i) => {
+      n.params = Object.assign({}, n.params || {});
+      n.x = Number(n.x ?? 400); n.y = Number(n.y ?? 100);
+      n.name = n.name || getSpec(n.type).label;
+      n.id = n.id || uid("imp");
+    });
+    state.graph = clean;
+    state.selectedNodeId = null; state.selectedEdgeId = null;
+    state.selectedIds.clear();
+    state.moeExpanded.clear(); state.moeDemo = {};
+    renderGlobalForm();
+    await refreshAll(true);
+    fitView();
+    toast(`已载入「${label || clean.name || "新设计"}」（按 Ctrl+Z 可撤销返回原图）`, "success");
+  }
+
+  async function importJsonFile(file) {
+    try {
+      const txt = await file.text();
+      const data = JSON.parse(txt);
+      const g = data && Array.isArray(data.nodes) ? data : (data && data.graph && Array.isArray(data.graph.nodes) ? data.graph : null);
+      if (!g) { toast("该 JSON 不是 Matrix Studio 图设计文件（找不到 nodes 字段）", "error"); return; }
+      await loadNewGraph(g, g.name || file.name);
+    } catch (e) {
+      toast("读取设计 JSON 失败: " + e.message, "error");
+    }
+  }
+
+  function loadSnapshots() {
+    try { state.snapshots = JSON.parse(localStorage.getItem("matrix_studio_snaps_v1") || "[]"); } catch (e) { state.snapshots = []; }
+  }
+
+  function persistSnapshots() {
+    try { localStorage.setItem("matrix_studio_snaps_v1", JSON.stringify(state.snapshots.slice(0, 40))); } catch (e) { toast("localStorage 空间不足，请先下载备份", "error"); }
+  }
+
+  function renderSnapList() {
+    loadSnapshots();
+    const box = $("snap-list");
+    if (!box) return;
+    if (!state.snapshots.length) {
+      box.innerHTML = `<div class="hint-text">还没有保存过快照。给当前设计起个名字点「保存快照」，之后改乱了可以一键切回对比。</div>`;
+      return;
+    }
+    box.innerHTML = state.snapshots.map((s) => `<div class="snap-row">
+      <div class="snap-head">
+        <span class="snap-title">${esc(s.name)}</span>
+        <div style="display:flex;gap:6px">
+          <button class="mini-btn primary-mini" data-snap-act="load" data-sid="${s.id}">恢复</button>
+          <button class="mini-btn" data-snap-act="dl" data-sid="${s.id}">下载</button>
+          <button class="mini-btn danger-mini" data-snap-act="del" data-sid="${s.id}">删除</button>
+        </div>
+      </div>
+      <div class="snap-meta">${esc(s.ts)} · ${s.nodeCount} 个节点 · 参数量 ${esc(s.paramsText)}</div>
+    </div>`).join("");
+  }
+
+  // ==================== 多选、框选与批量串联 ====================
+  function syncSelectionVisuals() {
+    state.nodeEls.forEach((el, id) => {
+      el.classList.toggle("multi-selected", state.selectedIds.has(id));
+      el.classList.toggle("selected", id === state.selectedNodeId && !state.selectedIds.has(id));
+    });
+    updateSelBar();
+  }
+
+  function updateSelBar() {
+    const bar = $("sel-bar");
+    if (!bar) return;
+    const n = state.selectedIds ? state.selectedIds.size : 0;
+    bar.classList.toggle("hidden", n === 0);
+    $("sel-count").textContent = `已选 ${n} 项`;
+  }
+
+  function updateEmptyHint() {
+    const el = $("empty-canvas-hint");
+    if (!el) return;
+    el.classList.toggle("hidden", !(state.graph && state.graph.nodes.length === 0));
+  }
+
+  function mainInputPort(n) {
+    const spec = getSpec(n.type);
+    for (const k of ["hidden", "in", "main", "a", "ids", "pixels", "mel"]) {
+      if ((spec.inputs || []).some((p) => p.id === k)) return k;
+    }
+    return (spec.inputs || [])[0]?.id || null;
+  }
+
+  function mainOutputPort(n) {
+    const spec = getSpec(n.type);
+    for (const k of ["out", "logits"]) {
+      if ((spec.outputs || []).some((p) => p.id === k)) return k;
+    }
+    return (spec.outputs || [])[0]?.id || null;
+  }
+
+  function selectedNodesSorted() {
+    const orderIdx = {};
+    (state.analysis?.order || []).forEach((id, i) => { orderIdx[id] = i; });
+    return Array.from(state.selectedIds || []).map(getNode).filter(Boolean)
+      .sort((a, b) => ((orderIdx[a.id] ?? 9999) - (orderIdx[b.id] ?? 9999)) || (a.y - b.y));
+  }
+
+  function rawWireLink(s, sp, t, tp, replaceSingle) {
+    if (s === t || !s || !t || !sp || !tp) return;
+    if (replaceSingle) {
+      state.graph.edges = state.graph.edges.filter((e) => !(e.target === t && e.targetPort === tp));
+    }
+    state.graph.edges.push({ id: uniqueEdgeId(), source: s, sourcePort: sp, target: t, targetPort: tp });
+  }
+
+  function wireSelectedInSequence() {
+    const list = selectedNodesSorted().filter((n) => mainOutputPort(n));
+    if (list.length < 2) { toast("请至少选择 2 个有输出端口的节点", "error"); return; }
+    snapshot();
+    for (let i = 0; i < list.length - 1; i++) {
+      const a = list[i], b = list[i + 1];
+      const ip = mainInputPort(b);
+      if (ip) rawWireLink(a.id, mainOutputPort(a), b.id, ip, !MULTI_PORTS.has(b.type + ":" + ip));
+    }
+    refreshLight();
+    toast(`已按拓扑顺序串联选中的 ${list.length} 个节点`, "success");
+  }
+
+  function duplicateAndChainSelected(totalOverride) {
+    const total = Math.max(1, Math.min(64, Number(totalOverride ?? $("rep-total")?.value ?? 2) || 2));
+    const list = selectedNodesSorted();
+    if (!list.length) { toast("请先框选或 Ctrl+点击选中节点", "error"); return; }
+    if (total < 2) { toast("总份数至少为 2（设为 2 表示原段 + 1 份拷贝）；只想串联请点「串联选中」"); return; }
+    snapshot();
+
+    const S = new Set(list.map((n) => n.id));
+    const internalEdges = state.graph.edges.filter((e) => S.has(e.source) && S.has(e.target));
+    const minY = Math.min(...list.map((n) => n.y));
+    const maxBottom = Math.max(...list.map((n) => n.y + (n._h || 140)));
+    const bandH = Math.max(160, maxBottom - minY + 60);
+
+    const entryTargets = []; // 原节点对象列表：作为下一段主链输入入口
+    for (const n of list) {
+      const mp = mainInputPort(n);
+      if (!mp) continue;
+      const hasInOnMp = state.graph.edges.some((e) => e.target === n.id && e.targetPort === mp);
+      const hasExtIn = state.graph.edges.some((e) => e.target === n.id && e.targetPort === mp && !S.has(e.source));
+      if (!hasInOnMp || hasExtIn) entryTargets.push({ node: n, port: mp });
+    }
+    const exitNode = [...list].reverse().find((n) => mainOutputPort(n)) || list[list.length - 1];
+    const exitPort = mainOutputPort(exitNode);
+
+    const idMaps = [];
+    idMaps[0] = {};
+    for (const n of list) idMaps[0][n.id] = n.id;
+
+    // 外部输出边（除旁路抽头 motion_bridge 外）改接到最后一份拷贝
+    const extOutEdges = total > 1 ? state.graph.edges.filter((e) => S.has(e.source) && !S.has(e.target) && getNode(e.target)?.type !== "motion_bridge") : [];
+    const extOutIds = new Set(extOutEdges.map((e) => e.id));
+    state.graph.edges = state.graph.edges.filter((e) => !extOutIds.has(e.id));
+
+    const allIds = new Set(state.graph.nodes.map((n) => n.id));
+    for (let k = 1; k < total; k++) {
+      idMaps[k] = {};
+      for (const orig of list) {
+        let nid = uid("cp");
+        while (allIds.has(nid)) nid = uid("cp");
+        allIds.add(nid);
+        idMaps[k][orig.id] = nid;
+        const cp = JSON.parse(JSON.stringify(orig));
+        cp.id = nid;
+        cp.name = `${orig.name || orig.id} · 份${k + 1}`;
+        cp.x = orig.x;
+        cp.y = orig.y + k * bandH;
+        if (cp.type === "transformer_block") cp.params.origin_layer_id = null;
+        state.graph.nodes.push(cp);
+      }
+      for (const ie of internalEdges) {
+        state.graph.edges.push({
+          id: uniqueEdgeId(), source: idMaps[k][ie.source], sourcePort: ie.sourcePort,
+          target: idMaps[k][ie.target], targetPort: ie.targetPort,
+        });
+      }
+    }
+
+    // 段与段首尾串联
+    for (let k = 1; k < total; k++) {
+      const prevExitId = idMaps[k - 1][exitNode.id];
+      const entryMap = entryTargets.length ? entryTargets : (mainInputPort(list[0]) ? [{ node: list[0], port: mainInputPort(list[0]) }] : []);
+      for (const et of entryMap) {
+        const tId = idMaps[k][et.node.id];
+        const single = !MULTI_PORTS.has(et.node.type + ":" + et.port);
+        rawWireLink(prevExitId, exitPort, tId, et.port, single);
+      }
+    }
+
+    // 外部输出重接到最后一份拷贝的对应节点
+    for (const eo of extOutEdges) {
+      const newSrc = idMaps[total - 1][eo.source] || eo.source;
+      rawWireLink(newSrc, eo.sourcePort, eo.target, eo.targetPort, false);
+    }
+
+    state.selectedIds = new Set(list.map((n) => n.id));
+    refreshLight().then(() => {
+      // 把整段（含新拷贝）纳入选中高亮
+      const allNew = new Set();
+      for (let k = 0; k < total; k++) for (const id of Object.values(idMaps[k])) allNew.add(id);
+      state.selectedIds = allNew;
+      syncSelectionVisuals();
+    });
+    toast(`已把选中的 ${list.length} 个节点复制串联为 ${total} 份（内部拓扑完整保留，新拷贝已接入原外部出线）`, "success");
+  }
+
+  function deleteSelectedNodes() {
+    const ids = new Set(state.selectedIds || []);
+    if (ids.size === 0 && state.selectedNodeId) ids.add(state.selectedNodeId);
+    if (!ids.size) return;
+    snapshot();
+    state.graph.nodes = state.graph.nodes.filter((n) => !ids.has(n.id));
+    state.graph.edges = state.graph.edges.filter((e) => !ids.has(e.source) && !ids.has(e.target));
+    state.selectedIds.clear();
+    if (state.selectedNodeId && ids.has(state.selectedNodeId)) state.selectedNodeId = null;
+    refreshLight();
+    toast(`已删除 ${ids.size} 个选中节点`);
+  }
+
+  // ==================== 加载权重直接生成实测 UI ====================
+  function renderGenCardHtml() {
+    const f = state.genForm;
+    if (!f.ckpt) f.ckpt = state.mig.source || state.knownPaths.v5_sft || "";
+    return `<div class="card">
+      <div class="card-title">加载权重并真实生成一句话</div>
+      <div class="hint-text" style="margin-top:0">直接把当前画布模型实例化到 GPU（不足时自动用 CPU）并做自回归生成，用来检验「改结构/换层序/继承权重」后模型是否依然会说人话。生成完自动释放显存。</div>
+      <div class="field-label" style="font-size:11px;color:var(--muted);margin-top:8px">提示词 (prompt)</div>
+      <input id="gen-prompt" class="text-input" style="width:100%" value="${esc(f.prompt)}" />
+      <div class="field-label" style="font-size:11px;color:var(--muted);margin-top:6px">加载的权重路径（.pth / .safetensors / HF 目录；留空则用纯随机初始化测试）</div>
+      <input id="gen-ckpt" class="text-input mono" style="width:100%;font-size:11px" value="${esc(f.ckpt)}" placeholder="例如 .pth 或导出的自定义 checkpoint" />
+      <div class="chip-row">
+        ${state.knownPaths.v5_sft ? '<button class="chip-btn" data-gen-fill="v5">填 V5 SFT</button>' : ""}
+        <button class="chip-btn" data-gen-fill="last">填刚导出的权重</button>
+        <button class="chip-btn" data-gen-fill="">清空（测随机初始化）</button>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+        <label class="rep-label">新 token 数 <input id="gen-maxnew" type="number" value="${f.maxNew}" min="1" max="128" style="width:56px" /></label>
+        <label class="rep-label">温度 (0=贪婪) <input id="gen-temp" type="number" step="0.1" value="${f.temp}" min="0" max="5" style="width:56px" /></label>
+        <label style="font-size:11px;color:#cbd5e1;display:flex;align-items:center;gap:4px"><input type="checkbox" id="gen-wrap" ${f.wrap ? "checked" : ""} /> ChatML 包装</label>
+      </div>
+      <input id="gen-tok" class="text-input mono" style="width:100%;font-size:11px;margin-top:6px" value="${esc(f.tok)}" placeholder="Tokenizer 路径（留空自动检测；非本机默认模型时请指定）" />
+      <button id="btn-run-gen" class="btn btn-accent full-width">加载模型并生成</button>
+      <div id="gen-result-box"></div>
+    </div>`;
+  }
+
+  function renderGenResult(job) {
+    const box = $("gen-result-box");
+    if (!box) return;
+    if (job) {
+      if (job.status === "running") {
+        box.innerHTML = `<div style="margin-top:10px">
+          <div class="kv-row"><span class="k">后台任务运行中</span><span class="v">${job.progress}%</span></div>
+          <div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>
+          <div class="muted-small">${esc(job.stage)}</div>
+        </div>`;
+        return;
+      }
+      if (job.status === "error") {
+        box.innerHTML = `<div class="issue-item error" style="margin-top:10px">${esc(job.error || "生成失败")}</div>`;
+        return;
+      }
+    }
+    if (state.lastGenResult) {
+      const r = state.lastGenResult;
+      box.innerHTML = `<div class="card" style="margin-top:10px;margin-bottom:0;background:rgba(34,211,238,0.05);border-color:rgba(34,211,238,.3)">
+        <div class="kv-row"><span class="k">运行环境</span><span class="v">${esc(r.device)} · ${esc(r.dtype)} · ${r.new_token_count} tokens</span></div>
+        <div class="kv-row"><span class="k">生成耗时 / 速度</span><span class="v">${r.gen_seconds}s (${r.tok_per_sec} tok/s)</span></div>
+        ${r.matched_param_ratio !== null && r.matched_param_ratio !== undefined ? `<div class="kv-row"><span class="k">源权重继承比例</span><span class="v">${(r.matched_params_in_source_ratio * 100).toFixed(1)}%</span></div>` : ""}
+        <div style="font-size:11px;color:#67e8f9;margin-top:6px">模型生成的回复：</div>
+        <div class="mono-box" style="color:#f8fafc;font-size:13px;line-height:1.6;background:#0b1528">${esc(r.generated_text || "(生成结束（可能立即遇到 EOS）")}</div>
+        <div class="hint-text">${esc(r.note || "")}${r.stopped_on_eos ? " 已正常命中结束符停止。" : ""}</div>
+      </div>`;
+    }
+  }
+
+  function runGenTask() {
+    state.genForm = {
+      prompt: $("gen-prompt")?.value || "", ckpt: ($("gen-ckpt")?.value || "").trim(),
+      maxNew: Number($("gen-maxnew")?.value || 24), temp: Number($("gen-temp")?.value || 0),
+      wrap: $("gen-wrap")?.checked !== false, tok: ($("gen-tok")?.value || "").trim(),
+    };
+    fetch("/api/generate_text", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        graph: state.graph, checkpoint: state.genForm.ckpt, prompt: state.genForm.prompt,
+        max_new_tokens: state.genForm.maxNew, temperature: state.genForm.temp,
+        chat_wrap: state.genForm.wrap, tokenizer: state.genForm.tok, mode: state.mig.mode,
+      }),
+    }).then((r) => r.json()).then((r) => {
+      if (r.error || !r.job_id) {
+        renderGenResult({ status: "error", error: r.error || "启动生成失败" });
+        return;
+      }
+      const btn = $("btn-run-gen");
+      if (btn) { btn.disabled = true; btn.textContent = "正在加载与生成…"; }
+      clearInterval(state.genTimer);
+      state.genTimer = setInterval(async () => {
+        try {
+          const job = await fetch("/api/job/" + r.job_id).then((x) => x.json());
+          renderGenResult(job);
+          if (job.status === "done" || job.status === "error") {
+            clearInterval(state.genTimer);
+            if (btn) { btn.disabled = false; btn.textContent = "加载模型并生成"; }
+            if (job.status === "done") { state.lastGenResult = job.result; renderGenResult(); toast("生成完成，模型显存已释放", "success"); }
+          }
+        } catch (e) {}
+      }, 1200);
+    });
+  }
+
   // ==================== 事件绑定 ====================
   function bindEvents() {
     // 顶栏
@@ -1938,6 +2340,70 @@
     };
     $("btn-verify-top").onclick = runVerify;
     $("btn-ckpt-top").onclick = openCkptModal;
+    $("btn-new-from-scratch").onclick = () => $("modal-new").classList.remove("hidden");
+    document.querySelectorAll("[data-new-mode]").forEach((b) => {
+      b.onclick = async () => {
+        const mode = b.dataset.newMode;
+        $("modal-new").classList.add("hidden");
+        if (mode === "blank") {
+          const g = { name: "从零新建的空白模型", globals: Object.assign({}, state.defaultGlobals), nodes: [], edges: [] };
+          await loadNewGraph(g, "完全空白画布");
+        } else if (mode === "minimal_lm") {
+          await loadNewGraph(createMinimalLMGraph(), "最小可运行语言骨架");
+        } else {
+          await loadNewGraph(createAtomBlockGraph(), "纯原子积木自定义块骨架");
+        }
+      };
+    });
+    $("btn-import-json-design").onclick = () => $("json-file-input").click();
+    $("json-file-input").addEventListener("change", (e) => {
+      const f = e.target.files?.[0];
+      if (f) importJsonFile(f);
+      e.target.value = "";
+    });
+    $("btn-snapshots").onclick = () => { renderSnapList(); $("modal-snap").classList.remove("hidden"); };
+    $("btn-save-snap").onclick = () => {
+      loadSnapshots();
+      const name = ($("snap-name").value || "").trim() || (state.graph.name || "设计") + " " + new Date().toLocaleTimeString();
+      state.snapshots.unshift({
+        id: uid("snap"), name, ts: new Date().toLocaleString(),
+        nodeCount: state.graph.nodes.length,
+        paramsText: fmtParams(state.analysis?.stats?.total_params || 0),
+        json: JSON.stringify(state.graph),
+      });
+      persistSnapshots();
+      renderSnapList();
+      $("snap-name").value = "";
+      toast("已保存设计快照：" + name, "success");
+    };
+    $("snap-list").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-snap-act]");
+      if (!btn) return;
+      loadSnapshots();
+      const idx = state.snapshots.findIndex((s) => s.id === btn.dataset.sid);
+      if (idx < 0) return;
+      const s = state.snapshots[idx];
+      if (btn.dataset.snapAct === "load") {
+        $("modal-snap").classList.add("hidden");
+        loadNewGraph(JSON.parse(s.json), s.name);
+      } else if (btn.dataset.snapAct === "dl") {
+        downloadText(`${s.name.slice(0, 30)}.graph.json`, s.json, "application/json");
+      } else if (btn.dataset.snapAct === "del") {
+        state.snapshots.splice(idx, 1);
+        persistSnapshots();
+        renderSnapList();
+      }
+    });
+    $("empty-canvas-hint").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-qa-type]");
+      if (!b) return;
+      const w = screenToWorld(viewport.getBoundingClientRect().left + viewport.clientWidth / 2, viewport.getBoundingClientRect().top + viewport.clientHeight / 2);
+      addNodeOfType(b.dataset.qaType, w.x - NODE_W / 2, w.y - 50);
+    });
+    $("btn-sel-chain").onclick = wireSelectedInSequence;
+    $("btn-sel-dup").onclick = () => duplicateAndChainSelected(Number($("rep-total").value));
+    $("btn-sel-del").onclick = deleteSelectedNodes;
+    $("btn-sel-clear").onclick = () => { state.selectedIds.clear(); syncSelectionVisuals(); };
     const btnAllMoe = $("btn-toggle-all-moe");
     if (btnAllMoe) btnAllMoe.onclick = toggleAllMoe;
     $("ckpt-quick-sft").onclick = () => { $("ckpt-source").value = state.knownPaths.v5_sft || ""; state.ckpt.source = $("ckpt-source").value; };
@@ -2035,6 +2501,12 @@
     });
     viewport.addEventListener("drop", (e) => {
       if (e.target.closest(".stack-panel")) return;
+      const files = e.dataTransfer.files;
+      if (files && files.length && files[0].name.toLowerCase().endsWith(".json")) {
+        e.preventDefault();
+        importJsonFile(files[0]);
+        return;
+      }
       const type = e.dataTransfer.getData("text/plain");
       if (type && state.specs[type]) {
         e.preventDefault();
@@ -2224,6 +2696,15 @@
 
     // Export / 权重继承 tab 事件
     $("rtab-export").addEventListener("click", (e) => {
+      if (e.target.id === "btn-run-gen") { runGenTask(); return; }
+      const gf = e.target.closest("[data-gen-fill]");
+      if (gf) {
+        const k = gf.dataset.genFill;
+        const val = k === "v5" ? (state.knownPaths.v5_sft || "") : k === "last" ? (state.lastCkptResult?.output || "") : "";
+        $("gen-ckpt").value = val;
+        state.genForm.ckpt = val;
+        return;
+      }
       const srcChip = e.target.closest("[data-mig-src]");
       if (srcChip) {
         const p = srcChip.dataset.migSrc === "v5_pre" ? state.knownPaths.v5_pre : state.knownPaths.v5_sft;
@@ -2330,11 +2811,24 @@
       zoomAtPoint(e.clientX, e.clientY, factor);
     }, { passive: false });
 
-    let dragMode = null; // 'pan' | 'node' | 'wire'
+    let dragMode = null; // 'pan' | 'node' | 'wire' | 'marquee'
     let dragInfo = null;
 
     viewport.addEventListener("pointerdown", (e) => {
-      if (e.target.closest(".stack-panel") || e.target.closest(".canvas-toolbar") || e.target.closest(".zoom-bar")) return;
+      if (e.target.closest(".stack-panel") || e.target.closest(".canvas-toolbar") || e.target.closest(".zoom-bar") || e.target.closest(".sel-bar") || e.target.closest(".empty-hint")) return;
+
+      if (e.shiftKey && e.button === 0) {
+        dragMode = "marquee";
+        dragInfo = { sx: e.clientX, sy: e.clientY };
+        const vrect = viewport.getBoundingClientRect();
+        const mb = $("marquee-box");
+        mb.classList.remove("hidden");
+        mb.style.left = (e.clientX - vrect.left) + "px";
+        mb.style.top = (e.clientY - vrect.top) + "px";
+        mb.style.width = "0px"; mb.style.height = "0px";
+        e.preventDefault();
+        return;
+      }
 
       // 端口拖线
       const handle = e.target.closest(".port-handle");
@@ -2356,15 +2850,30 @@
         const nid = card.dataset.nid;
         const n = getNode(nid);
         if (!n) return;
+        if (e.ctrlKey || e.metaKey) {
+          if (state.selectedIds.has(nid)) state.selectedIds.delete(nid);
+          else state.selectedIds.add(nid);
+          state.selectedNodeId = nid;
+          state.selectedEdgeId = null;
+          syncSelectionVisuals();
+          renderEdges();
+          renderInspectorProps();
+          switchRightTab("props");
+          e.preventDefault();
+          return;
+        }
+        if (!state.selectedIds.has(nid)) state.selectedIds = new Set([nid]);
         state.selectedNodeId = nid;
         state.selectedEdgeId = null;
-        // 更新选中高亮但不立即重建 DOM（避免打断拖拽）
-        state.nodeEls.forEach((el, id) => el.classList.toggle("selected", id === nid));
+        syncSelectionVisuals();
         renderEdges();
         renderInspectorProps();
         switchRightTab("props");
+        const allStart = {};
+        state.selectedIds.forEach((id) => { const m = getNode(id); if (m) allStart[id] = { ox: m.x, oy: m.y }; });
+        if (!allStart[nid]) allStart[nid] = { ox: n.x, oy: n.y };
         dragMode = "node";
-        dragInfo = { nid, sx: e.clientX, sy: e.clientY, ox: n.x, oy: n.y, moved: false };
+        dragInfo = { nid, sx: e.clientX, sy: e.clientY, ox: n.x, oy: n.y, allStart, moved: false };
         e.preventDefault();
         return;
       }
@@ -2376,7 +2885,9 @@
         if (e.button === 0) {
           state.selectedNodeId = null;
           state.selectedEdgeId = null;
-          state.nodeEls.forEach((el) => el.classList.remove("selected"));
+          state.selectedIds.clear();
+          state.nodeEls.forEach((el) => el.classList.remove("selected", "multi-selected"));
+          updateSelBar();
           renderEdges();
           renderInspectorProps();
         }
@@ -2385,9 +2896,20 @@
 
     window.addEventListener("pointermove", (e) => {
       if (!dragMode || !dragInfo) return;
+      if (dragMode === "marquee") {
+        const vrect = viewport.getBoundingClientRect();
+        const mb = $("marquee-box");
+        const x0 = Math.min(dragInfo.sx, e.clientX) - vrect.left;
+        const y0 = Math.min(dragInfo.sy, e.clientY) - vrect.top;
+        mb.style.left = x0 + "px";
+        mb.style.top = y0 + "px";
+        mb.style.width = Math.abs(e.clientX - dragInfo.sx) + "px";
+        mb.style.height = Math.abs(e.clientY - dragInfo.sy) + "px";
+        return;
+      }
       if (dragMode === "pan") {
         const dx = e.clientX - dragInfo.sx, dy = e.clientY - dragInfo.sy;
-        if (Math.abs(dx) + Math.abs(dy) > 3) dragInfo.moved = true;
+        if (Math.abs(dx) + Math.abs(dy) > 3) { dragInfo.moved = true; state.userMovedPan = true; }
         state.pan.x = dragInfo.px + dx;
         state.pan.y = dragInfo.py + dy;
         applyTransform();
@@ -2396,12 +2918,15 @@
         const dy = (e.clientY - dragInfo.sy) / state.zoom;
         if (!dragInfo.moved && Math.hypot(dx, dy) > 2) { snapshot(); dragInfo.moved = true; }
         if (!dragInfo.moved) return;
-        const n = getNode(dragInfo.nid);
-        const card = state.nodeEls.get(dragInfo.nid);
-        if (!n || !card) return;
-        n.x = dragInfo.ox + dx; n.y = dragInfo.oy + dy;
-        card.style.left = n.x + "px"; card.style.top = n.y + "px";
-        updateNodePortOffsetPositions(nidSafe(dragInfo.nid), dx - (dragInfo.lastDx || 0), dy - (dragInfo.lastDy || 0));
+        const ddx = dx - (dragInfo.lastDx || 0), ddy = dy - (dragInfo.lastDy || 0);
+        for (const [id, st0] of Object.entries(dragInfo.allStart || { [dragInfo.nid]: { ox: dragInfo.ox, oy: dragInfo.oy } })) {
+          const m = getNode(id);
+          const card = state.nodeEls.get(id);
+          if (!m || !card) continue;
+          m.x = st0.ox + dx; m.y = st0.oy + dy;
+          card.style.left = m.x + "px"; card.style.top = m.y + "px";
+          updateNodePortOffsetPositions(nidSafe(id), ddx, ddy);
+        }
         dragInfo.lastDx = dx; dragInfo.lastDy = dy;
         updateAllEdgeGeometry();
       } else if (dragMode === "wire") {
@@ -2438,7 +2963,24 @@
 
     window.addEventListener("pointerup", (e) => {
       if (!dragMode || !dragInfo) return;
-      if (dragMode === "wire") {
+      if (dragMode === "marquee") {
+        $("marquee-box").classList.add("hidden");
+        const w1 = screenToWorld(dragInfo.sx, dragInfo.sy);
+        const w2 = screenToWorld(e.clientX, e.clientY);
+        const minX = Math.min(w1.x, w2.x), maxX = Math.max(w1.x, w2.x);
+        const minY = Math.min(w1.y, w2.y), maxY = Math.max(w1.y, w2.y);
+        const hitIds = [];
+        for (const n of state.graph.nodes) {
+          const w = state.nodeEls.get(n.id)?.offsetWidth || NODE_W;
+          const h = state.nodeEls.get(n.id)?.offsetHeight || 120;
+          if (n.x < maxX && n.x + w > minX && n.y < maxY && n.y + h > minY) hitIds.push(n.id);
+        }
+        state.selectedIds = new Set(hitIds);
+        state.selectedNodeId = hitIds[0] || null;
+        state.selectedEdgeId = null;
+        syncSelectionVisuals();
+        if (hitIds.length) { renderInspectorProps(); switchRightTab("props"); }
+      } else if (dragMode === "wire") {
         tempWire.style.display = "none";
         document.querySelectorAll(".port-handle.hover-target").forEach((h) => h.classList.remove("hover-target"));
         const under = document.elementFromPoint(e.clientX, e.clientY)?.closest(".port-handle");
@@ -2514,6 +3056,7 @@
       const inInput = tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable;
       if (e.key === "Escape") {
         if (!inInput) {
+          state.selectedIds.clear();
           state.selectedNodeId = null; state.selectedEdgeId = null;
           renderNodes(); renderEdges(); renderInspectorProps();
         }
@@ -2521,7 +3064,8 @@
       }
       if (inInput) return;
       if (e.key === "Delete" || e.key === "Backspace") {
-        if (state.selectedNodeId) { e.preventDefault(); deleteNode(state.selectedNodeId); }
+        if (state.selectedIds && state.selectedIds.size > 1) { e.preventDefault(); deleteSelectedNodes(); }
+        else if (state.selectedNodeId) { e.preventDefault(); deleteNode(state.selectedNodeId); }
         else if (state.selectedEdgeId) {
           e.preventDefault();
           snapshot();
@@ -2540,6 +3084,8 @@
       }
     });
   }
+
+  window.MatrixStudio = { state, duplicateAndChainSelected, wireSelectedInSequence, createAtomBlockGraph, createMinimalLMGraph, loadNewGraph };
 
   init().catch((e) => {
     console.error(e);

@@ -544,8 +544,63 @@ def preset_playground():
     return b.build()
 
 
+def preset_from_scratch():
+    """完全不用现成 Transformer 组合块，纯原子积木搭两层门控卷积 + 一层纯注意力混合块。"""
+    g_over = {
+        "hidden_size": 256, "vocab_size": 32000, "seq_len": 1024,
+        "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 32,
+        "num_experts": 4, "num_experts_per_tok": 1, "n_shared_experts": 0,
+        "swiglu_clamp": False,
+    }
+    b = GraphBuilder(g_over, "从零纯积木示例 · 门控卷积 + 纯注意力混合网络")
+    sid = b.add("src_ids", "src_ids", 180, 20, name="显式 Token 输入源")
+    emb = b.add("embed_tokens", "emb", 540, 20, params={"hidden_size": 256, "vocab_size": 32000}, name="词嵌入表 (256维)")
+    b.link(sid, "out", emb, "ids")
+    prev = emb
+
+    # 两组纯原子积木门控卷积残差块（可框选其中一组点“复制并串联”扩展层数）
+    y_cursor = 160
+    for gi in range(2):
+        y0 = y_cursor
+        ln = b.add("layer_norm", f"ln_{gi}", 540, y0, name=f"块{gi+1} · LayerNorm")
+        vl = b.add("linear_proj", f"vlin_{gi}", 210, y0 + 118, params={"out_dim": 256, "bias": False}, name=f"块{gi+1} · 值投影")
+        gl = b.add("linear_proj", f"glin_{gi}", 870, y0 + 118, params={"out_dim": 256, "bias": False}, name=f"块{gi+1} · 门控投影")
+        cv = b.add("conv1d_seq", f"conv_{gi}", 210, y0 + 255, params={"out_dim": 256, "kernel_size": 5, "stride": 1, "bias": True, "activation": "silu"}, name=f"块{gi+1} · Conv1D k=5")
+        sg = b.add("activation", f"sig_{gi}", 870, y0 + 255, params={"act": "sigmoid"}, name=f"块{gi+1} · Sigmoid")
+        ml = b.add("binary_op", f"mul_{gi}", 540, y0 + 392, params={"op": "mul"}, name=f"块{gi+1} · 门控相乘")
+        prj = b.add("linear_proj", f"prj_{gi}", 540, y0 + 530, params={"out_dim": 256, "bias": False}, name=f"块{gi+1} · 输出投影")
+
+        b.link(prev, "out", ln, "in")
+        b.link(ln, "out", vl, "in")
+        b.link(ln, "out", gl, "in")
+        b.link(vl, "out", cv, "in")
+        b.link(gl, "out", sg, "in")
+        b.link(cv, "out", ml, "a")
+        b.link(sg, "out", ml, "b")
+        b.link(ml, "out", prj, "in")
+        # 残差支路：用显式残差相加合并主干 prev 与 prj（也可换 expr_node）
+        ad = b.add("merge_add", f"add_{gi}", 540, y0 + 668, params={"auto_project": True, "scale_a": 1.0, "scale_b": 1.0}, name=f"块{gi+1} · 残差 Add")
+        b.link(prev, "out", ad, "a")
+        b.link(prj, "out", ad, "b")
+        prev = ad
+        y_cursor = y0 + 838
+
+    # 插入一层纯自注意力子层（无 FFN）体现自由混合
+    att = b.add("transformer_block", "att_only", 540, y_cursor, params={
+        "ffn_type": "none", "origin_layer_id": None, "use_qk_norm": False, "swiglu_clamp": False,
+    }, name="纯自注意力子层 (无 FFN)")
+    b.link(prev, "out", att, "hidden")
+    prev = att
+    fn = b.add("layer_norm", "final_ln", 540, y_cursor + 150, name="输出 LayerNorm")
+    lm = b.add("lm_head", "lm", 540, y_cursor + 280, params={"vocab_size": 32000, "tie_embeddings": False}, name="LM 输出头")
+    b.link(prev, "out", fn, "in")
+    b.link(fn, "out", lm, "hidden")
+    return b.build()
+
+
 def get_presets():
     return [
+        {"id": "from_scratch", "name": "从零纯积木示例 (无现成Transformer块)", "desc": "不用任何现成组合块：显式输入源 + LayerNorm/Linear/Conv1D/Sigmoid/门控相乘/表达式 拼出自定义块 + 纯注意力子层，演示平地起高楼。", "graph": preset_from_scratch()},
         {"id": "playground", "name": "多模态实验台 · 紧凑全要素 (新手推荐)", "desc": "仅 6 层一屏看清：视觉+音频 ctx 注入、跨层跳连、多路并联融合、256 瓶颈旁路、MTP 与 64D VRM 动作层桥。", "graph": preset_playground()},
         {"id": "v5", "name": "Nightmare V5 · 1.5B MoE (64k 词表)", "desc": "当前主力模型：16 层、前 3 层哈希路由、8 专家 top-2 + 1 共享专家。100% 继承 V5 权重。", "graph": preset_v5()},
         {"id": "v5_vision", "name": "V5 + 视觉识别外挂 (零干扰接入)", "desc": "ViT 视觉编码器冻结主干，通过零初始化门控交叉注意力接入第 4/9 层；初始文本表现与 V5 完全一致。", "graph": preset_v5_vision()},

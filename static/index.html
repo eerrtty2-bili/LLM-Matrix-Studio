@@ -19,6 +19,10 @@
     <div class="top-group preset-group">
       <select id="preset-select" title="选择预设架构"></select>
       <button id="btn-load-preset" class="btn">载入预设</button>
+      <button id="btn-new-from-scratch" class="btn" title="从零新建空白画布或最小可运行骨架">+ 从零新建</button>
+      <button id="btn-import-json-design" class="btn" title="打开本地 .json 图设计文件（也可把 .json 拖进画布）">导入设计</button>
+      <button id="btn-snapshots" class="btn" title="本地命名设计版本快照">快照</button>
+      <input type="file" id="json-file-input" accept=".json,application/json" style="display:none" />
     </div>
     <div class="top-group">
       <button id="btn-import-pth" class="btn" title="读取本地 .pth 权重并反向生成可视化结构，或作为继承源">从权重导入</button>
@@ -84,6 +88,29 @@
         </svg>
         <div id="edge-labels-layer" class="edge-labels-layer"></div>
         <div id="nodes-layer" class="nodes-layer"></div>
+      </div>
+
+      <!-- 多选浮动操作条 -->
+      <div id="sel-bar" class="sel-bar hidden">
+        <span id="sel-count" class="sel-count">已选 0 项</span>
+        <button id="btn-sel-chain" class="mini-btn" title="按拓扑顺序把选中节点依次串联">串联选中</button>
+        <label class="rep-label" title="含原段在内一共生成多少份（沿竖直方向排布并首尾相连）">总份数 <input id="rep-total" type="number" value="3" min="1" max="64" /></label>
+        <button id="btn-sel-dup" class="mini-btn primary-mini" title="复制选中子图并首尾串联（新层 origin_layer_id 置空）">复制并串联</button>
+        <button id="btn-sel-del" class="mini-btn danger-mini">删除选中</button>
+        <button id="btn-sel-clear" class="mini-btn">取消</button>
+      </div>
+      <div id="marquee-box" class="marquee-box hidden"></div>
+      <div id="empty-canvas-hint" class="empty-hint hidden">
+        <div class="empty-title">一张白纸，开始平地起高楼</div>
+        <div class="empty-sub">左侧「原子积木与表达式」可拼出任意自定义块 · 顶部「+ 从零新建」可换最小骨架 · Shift+拖动可框选</div>
+        <div class="empty-btns">
+          <button class="mini-btn" data-qa-type="src_ids">+ Token 输入源</button>
+          <button class="mini-btn" data-qa-type="embed_tokens">+ 词嵌入表</button>
+          <button class="mini-btn" data-qa-type="transformer_block">+ Transformer 层</button>
+          <button class="mini-btn" data-qa-type="conv1d_seq">+ 时序卷积</button>
+          <button class="mini-btn" data-qa-type="expr_node">+ 张量表达式</button>
+          <button class="mini-btn" data-qa-type="lm_head">+ LM 输出头</button>
+        </div>
       </div>
 
       <!-- 层栈排序浮动面板 -->
@@ -159,6 +186,52 @@
         <div class="hint-text">保存时会同时生成同名 <code>.graph.json</code> 拓扑文件：记录你自定义的跨层跳连、并联融合与外挂结构。下次在「从权重导入」里选择该 .pth，即可 100% 还原整张图。</div>
         <button id="btn-ckpt-run" class="btn btn-gold full-width">生成并写出权重 Checkpoint</button>
         <div id="ckpt-result"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 从零新建模态框 -->
+  <div id="modal-new" class="modal-mask hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>从零新建一个模型</span>
+        <button class="icon-btn" data-close-modal="modal-new">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="hint-text" style="margin-bottom:12px;margin-top:0">原设计已自动加入撤销栈，创建后按 <b>Ctrl+Z</b> 可随时退回。</div>
+        <div class="new-opt-list">
+          <button class="new-opt-card" data-new-mode="blank">
+            <div class="new-opt-title">1 · 完全空白画布</div>
+            <div class="new-opt-desc">0 个节点的纯白纸。输入源、嵌入表、算子、外挂、输出头全部自己决定，100% 自由。</div>
+          </button>
+          <button class="new-opt-card" data-new-mode="minimal_lm">
+            <div class="new-opt-title">2 · 最小可运行语言骨架（推荐起步）</div>
+            <div class="new-opt-desc">已连好 Token 输入源 → 词嵌入 Embedding → LM 输出头。开箱即可跑通前向/生成，在中间自由插入你的层与支路。</div>
+          </button>
+          <button class="new-opt-card" data-new-mode="atom_block">
+            <div class="new-opt-title">3 · 纯原子积木自定义块（演示图形化编程）</div>
+            <div class="new-opt-desc">不用任何现成 Transformer 块：用 LayerNorm + 线性 + Conv1D + Sigmoid 门控 + 张量表达式残差拼一个原创混合块，框选它再点「复制并串联」即可叠成深层网络。</div>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 版本快照模态框 -->
+  <div id="modal-snap" class="modal-mask hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>本地设计版本快照（保存在浏览器 localStorage）</span>
+        <button class="icon-btn" data-close-modal="modal-snap">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">给当前画布设计起个名字</label>
+        <div style="display:flex;gap:8px">
+          <input id="snap-name" class="text-input" style="flex:1" placeholder="例如：方案A-4层门控卷积 / 方案B-V5换层序" />
+          <button id="btn-save-snap" class="btn btn-accent">保存快照</button>
+        </div>
+        <div class="hint-text">设计快照只保存结构图 JSON（几 KB），不保存权重文件。恢复旧快照前也会自动备份当前画布到撤销栈。</div>
+        <div id="snap-list" class="snap-list"></div>
       </div>
     </div>
   </div>

@@ -1,0 +1,9 @@
+{
+  "max_abs_diff": 0.0,
+  "mean_abs_diff": 0.0,
+  "cosine_similarity": 0.9999998807907104,
+  "top1_agreement": 1.0,
+  "official_text": "你好！我是来自阿里云的超大规模语言模型，我叫通义千问。",
+  "our_text": "你好！我是来自阿里云的超大规模语言模型，我叫通义千问。",
+  "tokens_identical": true
+}

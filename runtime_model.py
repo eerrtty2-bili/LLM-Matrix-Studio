@@ -207,6 +207,35 @@ class HashRoutedFFN(nn.Module):
         return y.view(bsz, seq_len, hidden_dim)
 
 
+
+class Conv1dSeq(nn.Module):
+    def __init__(self, in_ch, out_ch, kernel_size=3, stride=1, dilation=1, bias=True, activation="silu"):
+        super().__init__()
+        self.kernel_size = kernel_size
+        self.dilation = dilation
+        self.activation = activation or "none"
+        self.conv = nn.Conv1d(in_ch, out_ch, kernel_size=kernel_size, stride=stride, dilation=dilation, bias=bias, padding=0)
+
+    def forward(self, x):
+        # x: [B, L, C] -> [B, C, L]
+        t = x.transpose(1, 2)
+        total_pad = self.dilation * (self.kernel_size - 1)
+        lp = (total_pad + 1) // 2
+        rp = total_pad - lp
+        if total_pad > 0:
+            t = F.pad(t, (lp, rp))
+        y = self.conv(t).transpose(1, 2)
+        if self.activation == "silu":
+            y = F.silu(y)
+        elif self.activation == "gelu":
+            y = F.gelu(y)
+        elif self.activation == "relu":
+            y = F.relu(y)
+        elif self.activation == "tanh":
+            y = torch.tanh(y)
+        return y
+
+
 class CrossAttnAdapter(nn.Module):
     def __init__(self, hidden_size, context_dim, num_heads=8, gate_init=0.0, rms_eps=1e-6):
         super().__init__()
@@ -248,9 +277,11 @@ class TransformerBlock(nn.Module):
             layer_cfg.get("rms_norm_eps", 1e-6), layer_cfg.get("dropout", 0.0),
         )
         self.input_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6))
-        self.post_attention_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6))
+        self.post_attention_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6)) if self.ffn_type != "none" else None
         clamp = layer_cfg.get("swiglu_clamp", True)
-        if self.ffn_type == "dense":
+        if self.ffn_type == "none":
+            self.mlp = None
+        elif self.ffn_type == "dense":
             self.mlp = FeedForward(d, layer_cfg["intermediate_size"], clamp)
         elif self.ffn_type == "hash_moe":
             self.mlp = HashRoutedFFN(d, layer_cfg["num_experts"], layer_cfg["moe_intermediate_size"],
@@ -270,11 +301,12 @@ class TransformerBlock(nn.Module):
         x = x + self.self_attn(self.input_layernorm(x), position_embeddings, attention_mask, self.rope_mode)
         if self.cross_attn is not None and ctx is not None:
             x = self.cross_attn(x, ctx)
-        h = self.post_attention_layernorm(x)
-        if isinstance(self.mlp, HashRoutedFFN):
-            x = x + self.mlp(h, token_ids=token_ids)
-        else:
-            x = x + self.mlp(h)
+        if self.mlp is not None:
+            h = self.post_attention_layernorm(x)
+            if isinstance(self.mlp, HashRoutedFFN):
+                x = x + self.mlp(h, token_ids=token_ids)
+            else:
+                x = x + self.mlp(h)
         return x
 
 
@@ -697,6 +729,25 @@ class GraphModel(nn.Module):
                 d = mh["dim"] if mh else num(self.g.get("hidden_size"), 1536)
                 v = num(_pval(p, "vocab_size", self.g, self.g["vocab_size"]))
                 mod = nn.Linear(d, v, bias=False)
+            elif t in ("src_ids", "src_image", "src_audio"):
+                mod = nn.Identity()
+            elif t == "layer_norm":
+                m_in = self._input_meta(analysis, nid, "in")
+                d = num(p.get("dim"), 0) if p.get("dim") not in (None, "") else (m_in["dim"] if m_in else num(self.g.get("hidden_size"), 1536))
+                eps = float(p.get("eps") if p.get("eps") not in (None, "") else self.g.get("rms_norm_eps", 1e-6))
+                mod = nn.LayerNorm(d, eps=eps, elementwise_affine=True)
+            elif t == "activation":
+                mod = nn.Identity()
+            elif t == "dropout":
+                mod = nn.Dropout(min(max(float(p.get("p", 0.1)), 0.0), 1.0))
+            elif t == "conv1d_seq":
+                m_in = self._input_meta(analysis, nid, "in")
+                in_c = m_in["dim"] if m_in else 8
+                out_c = num(p.get("out_dim"), 0) if p.get("out_dim") not in (None, "") else in_c
+                mod = Conv1dSeq(in_c, out_c, num(p.get("kernel_size"), 3), num(p.get("stride"), 1), num(p.get("dilation"), 1),
+                                bool(p.get("bias", True)), p.get("activation") or "silu")
+            elif t in ("binary_op", "expr_node"):
+                mod = nn.Identity()
             elif t == "mtp_head":
                 mh = self._input_meta(analysis, nid, "hidden")
                 d = mh["dim"] if mh else num(self.g.get("hidden_size"), 1536)
@@ -743,6 +794,12 @@ class GraphModel(nn.Module):
                     break
         self.canonical_map = self._build_canonical_map()
         self._out_meta_map = {nid: analysis["nodes"][nid]["outputs"] for nid in self.exec_order}
+        self._expr_fns = {}
+        for enid, enode in self.nodes.items():
+            if enode["type"] == "expr_node":
+                from graph_schema import compile_tensor_expr
+                ep = enode.get("params") or {}
+                self._expr_fns[enid] = compile_tensor_expr(ep.get("expr") or "a")
         self._rope_cache = {}
 
     def _embed_modules(self):
@@ -857,7 +914,8 @@ class GraphModel(nn.Module):
                     tok_ids = cand if cand.shape[1] == x.shape[1] else None
                 out = mod(x, pos, attention_mask, tok_ids, ctx)
                 values[(nid, "out")] = out
-                mlp_modules.append(mod.mlp)
+                if mod.mlp is not None:
+                    mlp_modules.append(mod.mlp)
             elif t == "linear_proj":
                 x = in_v.get("in")
                 out = mod(x)
@@ -904,6 +962,43 @@ class GraphModel(nn.Module):
                 if lm_logits is None or self.topo_pos[nid] > self.topo_pos.get(self._last_lm_node, -1):
                     lm_logits = logits
                     self._last_lm_node = nid
+            elif t == "src_ids":
+                values[(nid, "out")] = input_ids
+            elif t == "src_image":
+                values[(nid, "out")] = pixel_values
+            elif t == "src_audio":
+                values[(nid, "out")] = audio_mel
+            elif t == "layer_norm":
+                values[(nid, "out")] = mod(in_v.get("in"))
+            elif t == "activation":
+                x = in_v.get("in")
+                act = p.get("act") or "silu"
+                if act == "relu":
+                    y = F.relu(x)
+                elif act == "gelu":
+                    y = F.gelu(x)
+                elif act == "tanh":
+                    y = torch.tanh(x)
+                elif act == "sigmoid":
+                    y = torch.sigmoid(x)
+                elif act == "softmax":
+                    y = F.softmax(x, dim=int(p.get("softmax_dim", -1) or -1))
+                else:
+                    y = F.silu(x)
+                values[(nid, "out")] = y
+            elif t == "dropout":
+                values[(nid, "out")] = mod(in_v.get("in"))
+            elif t == "conv1d_seq":
+                values[(nid, "out")] = mod(in_v.get("in"))
+            elif t == "binary_op":
+                from graph_schema import run_binary_op
+                values[(nid, "out")] = run_binary_op(p.get("op") or "mul", in_v.get("a"), in_v.get("b"), bool(p.get("transpose_b", True)))
+            elif t == "expr_node":
+                a, b, c = in_v.get("a"), in_v.get("b"), in_v.get("c")
+                values[(nid, "out")] = self._expr_fns[nid](
+                    a, b, c,
+                    float(p.get("p0", 0.0) or 0.0), float(p.get("p1", 0.0) or 0.0), float(p.get("p2", 0.0) or 0.0)
+                )
             elif t == "mtp_head":
                 h = in_v.get("hidden")
                 plen, slen = self._in_prefix_suffix(nid, "hidden")
@@ -974,6 +1069,42 @@ class GraphModel(nn.Module):
                 if m:
                     return m.get("prefix_len", 0), m.get("suffix_len", 0)
         return 0, 0
+
+    @torch.no_grad()
+    def generate(self, input_ids, max_new_tokens=32, temperature=0.8, top_p=0.9, eos_token_id=None, do_sample=True, **kwargs):
+        """自回归生成（全前缀前向，无 KV cache 但位置与数值严格等价），返回完整 token 序列。"""
+        was_training = self.training
+        self.eval()
+        try:
+            out_ids = input_ids
+            for _ in range(max(1, int(max_new_tokens))):
+                out = self.forward(input_ids=out_ids, **kwargs)
+                logits = out["logits"]
+                if logits is None:
+                    raise RuntimeError("图中没有 LM Head，无法生成 token")
+                next_logit = logits[:, -1, :].float()
+                if do_sample and temperature and float(temperature) > 0:
+                    next_logit = next_logit / max(float(temperature), 1e-5)
+                    if top_p and float(top_p) < 1.0:
+                        sorted_logits, sorted_idx = torch.sort(next_logit, descending=True, dim=-1)
+                        probs = F.softmax(sorted_logits, dim=-1)
+                        cum = torch.cumsum(probs, dim=-1)
+                        keep = cum <= float(top_p)
+                        keep[:, 0] = True
+                        filtered = torch.full_like(sorted_logits, float("-inf"))
+                        filtered[keep] = sorted_logits[keep]
+                        next_logit = torch.zeros_like(next_logit).scatter(-1, sorted_idx, filtered)
+                    probs = F.softmax(next_logit, dim=-1)
+                    nxt = torch.multinomial(probs, num_samples=1)
+                else:
+                    nxt = torch.argmax(next_logit, dim=-1, keepdim=True)
+                out_ids = torch.cat([out_ids, nxt], dim=1)
+                if eos_token_id is not None and bool(torch.all(nxt == eos_token_id)):
+                    break
+            return out_ids
+        finally:
+            if was_training:
+                self.train()
 
     def canonical_state_dict(self):
         """导出与 MiniMind V4/V5 对齐的 state_dict 键名。"""
