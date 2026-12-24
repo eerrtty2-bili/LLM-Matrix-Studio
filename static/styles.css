@@ -565,3 +565,13 @@ body.ui-lang-zh .lang-en { display: none !important; }
 .rtabs .rtab { flex: 1; font-size: 12px; padding: 10px 6px; }
 
 .preset-group select { max-width: 295px; }
+
+/* 修复下拉菜单被顶栏 overflow-x:auto 裁剪的问题 */
+.topbar { overflow: visible; height: 56px; }
+.main-layout { height: calc(100vh - 56px); }
+.preset-group select { min-width: 0; }
+@media (max-width: 1180px) {
+  .topbar .brand-title { display: none; }
+  .preset-group select { max-width: 200px; }
+  .topbar .vram-pill { display: none; }
+}
