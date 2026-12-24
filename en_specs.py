@@ -6,6 +6,7 @@ import copy
 from graph_schema import NODE_SPECS
 
 NODE_EN = {
+    "delta_block": ("Linear Recurrent · Gated DeltaNet", "Gated DeltaNet-style gated delta linear attention (residual included, no FFN). Fixed-size matrix state S; mixes with Softmax blocks for hybrid architectures (BabyLM-style comparison). Pure PyTorch reference loop, no external kernels."),
     "embed_tokens": ("Token Embedding", "Maps input_ids [B, L] to hidden states [B, L, D]. Set custom vocab/hidden independently."),
     "transformer_block": ("Transformer Block", "Pre/Post-Norm causal or bidirectional self-attention + FFN. Connect left ctx port for cross-attention; hidden supports multiple incoming wires."),
     "linear_proj": ("Linear Projection", "Y = xW (+b) dimension change. Edge width updates with output dimension."),
@@ -38,6 +39,7 @@ NODE_EN = {
 }
 
 PARAM_EN = {
+    "window_size": "Sliding window size (sliding mask only)",
     "hidden_size": "Hidden width D (blank = global)",
     "vocab_size": "Vocabulary size V",
     "ffn_type": "FFN type",
@@ -126,6 +128,7 @@ OPTION_EN = {
     ("ffn_type", "none"): "Attention-only (no FFN)",
     ("mask_mode", "causal"): "Causal (autoregressive LLM)",
     ("mask_mode", "bidirectional"): "Bidirectional (Diffusion LM / DiT)",
+    ("mask_mode", "sliding"): "Sliding window causal (local attention)",
     ("block_style", "serial"): "Serial residual (standard)",
     ("block_style", "parallel"): "Parallel residual (PaLM style)",
     ("norm_pos", "pre"): "Pre-Norm",
@@ -159,9 +162,16 @@ OPTION_EN = {
 }
 
 
+PORT_LABEL_EN = {'a': 'a', 'a (x 别名, 主输入)': 'a (x alias, main input)', 'a (主路)': 'a (main branch)', 'a (左操作数)': 'a (left operand)', 'audio_tokens': 'audio_tokens', 'b': 'b', 'b (y 别名, 可选支路)': 'b (y alias, optional branch)', 'b (右操作数)': 'b (right operand)', 'b (支路)': 'b (branch)', 'c (可选第3路)': 'c (optional 3rd input)', 'cond_vec': 'cond_vec', 'context (K/V 外挂特征)': 'context (K/V plugin features)', 'ctx (外挂上下文·可选)': 'ctx (context, optional)', 'hidden': 'hidden', 'hidden (Query 主干)': 'hidden (Query backbone)', 'hidden (主干输入)': 'hidden (backbone input)', 'hidden (从某一层引出)': 'hidden (skip from layer)', 'hidden (可接多条入线)': 'hidden (multi-wire ok)', 'hidden (接最终 norm 后)': 'hidden (after final norm)', 'ids': 'ids', 'ids (可选, 默认 input_ids)': 'ids (optional, input_ids)', 'img_tokens': 'img_tokens', 'in': 'in', 'logits': 'logits', 'main (文本主干)': 'main (text backbone)', 'mel': 'mel', 'mel (可选, 默认 audio_mel)': 'mel (optional, audio_mel)', 'noise_pred': 'noise_pred', 'out': 'out', 'pixels': 'pixels', 'pixels (可选, 默认 pixel_values)': 'pixels (optional, pixel_values)', 'prefix (外挂 token 序列)': 'prefix (plugin token sequence)', 'z_t': 'z_t', 'z_t (可选, 默认 latents)': 'z_t (optional, latents)'}
+
 def get_specs_en():
     out = copy.deepcopy(NODE_SPECS)
     for t, spec in out.items():
+        for port_list_key in ("inputs", "outputs"):
+            for pdef in spec.get(port_list_key, []) or []:
+                lbl = pdef.get("label")
+                if lbl in PORT_LABEL_EN:
+                    pdef["label"] = PORT_LABEL_EN[lbl]
         if t in NODE_EN:
             spec["label"], spec["desc"] = NODE_EN[t]
         for f in spec.get("params", []):

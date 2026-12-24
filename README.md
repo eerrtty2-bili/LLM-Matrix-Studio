@@ -5,11 +5,22 @@
 > Program your own LLM / MoE architecture like a graphical node editor, then export a new weight Checkpoint (`.pth` / `.safetensors`) that inherits pretrained parameters.
 > Pure Python + vanilla Web UI (**zero npm build**), model runtime **only depends on PyTorch**.
 
-![Matrix Studio (English UI)](docs/images/ui_en_studio.png)
+![Matrix Studio — Program LLMs Visually](docs/images/poster_en_1_hero.png)
+
+<details>
+<summary><b>More promo posters (MoE expert internals &amp; hybrid architectures)</b></summary>
+
+![Look Inside Every MoE Expert](docs/images/poster_en_2_moe.png)
+![Beyond Transformers: Loops, Diffusion, DeltaNets](docs/images/poster_en_3_blocks.png)
+</details>
 
 Matrix Studio is an open-source **graphical-programming-style LLM / MoE architecture and weight-assembly workbench**. You can start from a completely blank canvas, assemble mid-level Transformer blocks or width-tunable matrix blocks, pack custom subroutines into recurrent loops, wire vision/audio plugins with zero-init gated cross-attention, or build masked diffusion / latent denoising models — and inherit matching weights from an existing checkpoint without writing boilerplate `nn.Module` code.
 
-It grew out of the [Nightmare](https://github.com/eerrtty2-bili/NightmareV5) / [MiniMind](https://github.com/jingyaogong/minimind) ecosystem. **The UI defaults to English**; click **`中文`** in the top-right of the header to switch to Chinese at any time (your preference is remembered locally).
+It grew out of the [Nightmare](https://github.com/eerrtty2-bili/NightmareV5) / [MiniMind](https://github.com/jingyaogong/minimind) ecosystem. **The UI defaults to pure English**; click **`中文`** in the top-right of the header to switch to pure Chinese (source-level i18n, zero mixed-language clutter; your choice is remembered).
+
+- **First-principles clean UI**: only 3 right-hand tabs (**Inspect / Verify / Export**), File/Tools dropdown menus, an accordion block palette, progressive parameter disclosure, and a collapsible 3-step onboarding pill — no wall of buttons.
+- **14 presets** including Gated DeltaNet + Softmax MoE hybrid, LoopLM weight-shared loops, masked diffusion LMs, latent DiT denoisers, and multimodal vision/audio/MTP/motion-bridge setups.
+- **Paper/architecture fit notes**: see [docs/architecture_adaptation.md](docs/architecture_adaptation.md) (in Chinese) for an honest breakdown of what layer-graph editing supports vs KV-cache runtime strategies vs training/storage infrastructure. Promo posts and copy: [docs/promo_copy_en.md](docs/promo_copy_en.md) · [中文推广文案](docs/promo_copy.md).
 
 ---
 
@@ -66,7 +77,7 @@ All start-over actions push to the undo stack (**Ctrl+Z** returns to your previo
 ### Block Builder (topbar button)
 Pick a block archetype (`Transformer`, `Matrix block`, `Attention-only`, `Loop block`, `Latent diffusion chain`) and set:
 - Hidden width `D`, inner width (`inner_dim`), FFN type (`moe` / `dense` / `hash_moe` / `none`), expert count / top-k, Q / KV heads.
-- `mask_mode` (causal / bidirectional), `block_style` (serial / parallel), `norm_pos` (pre / post).
+- `mask_mode` (causal / bidirectional / **sliding** with `window_size`), `block_style` (serial / parallel), `norm_pos` (pre / post). **Native `delta_block` (Gated DeltaNet linear recurrence)** is also built in, with a `hybrid_delta` Gated DeltaNet + Softmax MoE preset.
 - Batch generation count (1–64 blocks in one click), inheritance start `origin_layer_id`, and whether to auto-append to the main chain.
 
 ### Matrix Block (`matrix_block`)
@@ -88,8 +99,6 @@ Explicit sources (`input_ids`, pixels, mel, `latents`), LayerNorm, RMSNorm, acti
 ---
 
 ## MoE Expert Inspection & Live Router Test
-
-![MoE real router inspection](docs/images/ui_moe_router_demo.png)
 
 - Expand MoE / Hash-MoE cards on canvas to show every expert's `G/U/D` matrix bars and the shared expert row. Expanded layouts re-flow automatically so cards never overlap.
 - Click **Real Router Test** (or `Details on Right` → `Real Checkpoint Test`): reads **only** the target layer's `mlp.gate.weight` (or Mixtral `block_sparse_moe.gate.weight`) and embedding rows via `mmap` / `safe_open` (~0.1s, no full 3GB load). Shows per-expert token hit counts, average routing weights, sample token IDs, and per-token top-k percentages.

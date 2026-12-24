@@ -513,11 +513,11 @@ def preset_playground():
     for bid, ft, y in specs:
         b.add("transformer_block", bid, 520, y, params={
             "ffn_type": ft, "origin_layer_id": None,
-        }, name=f"Block {bid[-1]} ({ {'hash_moe': 'Hash-MoE', 'moe': 'MoE', 'dense': 'Dense'}[ft] })")
+        }, name=f"第 {int(bid[-1]) + 1} 层 ({ {'hash_moe': 'Hash-MoE', 'moe': 'MoE', 'dense': 'Dense'}[ft] })")
         b.link(prev, "out", bid, "hidden")
         prev = bid
     fn = b.add("rms_norm", "final_norm", 520, 1050, name="最终 RMSNorm")
-    lm = b.add("lm_head", "lm_head", 520, 1190, params={"tie_embeddings": False}, name="LM Head")
+    lm = b.add("lm_head", "lm_head", 520, 1190, params={"tie_embeddings": False}, name="LM 输出头")
     b.link(prev, "out", fn, "in")
     b.link(fn, "out", lm, "hidden")
 
@@ -699,12 +699,46 @@ def preset_latent_diffusion():
     return b.build()
 
 
+def preset_hybrid_delta():
+    """Gated DeltaNet 线性循环与 Softmax 注意力交替混合（BabyLM 混合架构思路）。"""
+    b = GraphBuilder({
+        "hidden_size": 512, "vocab_size": 32000, "seq_len": 1024,
+        "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 64,
+        "intermediate_size": 1024, "num_experts": 8, "num_experts_per_tok": 2,
+        "moe_intermediate_size": 1024, "n_shared_experts": 0, "swiglu_clamp": False,
+    }, "Gated DeltaNet 混合示例 (线性循环 + Softmax + MoE)")
+    x, y = 620, 180
+    emb = b.add("embed_tokens", "emb", x, 10, name="Token Embedding")
+    prev = emb
+    for blk_i in range(2):
+        # 每组 2 个 Gated DeltaNet + 1 个 Softmax + MoE FFN 层
+        for d_i in range(2):
+            did = f"delta_{blk_i}_{d_i}"
+            b.add("delta_block", did, x, y, params={"hidden_size": None, "num_heads": 4, "head_dim": None, "residual": True}, name=f"Gated DeltaNet 层 ({blk_i*2+d_i+1})")
+            b.link(prev, "out", did, "hidden")
+            prev = did
+            y += 170
+        att = f"mix_moe_{blk_i}"
+        b.add("transformer_block", att, x, y, params={
+            "ffn_type": "moe", "hidden_size": None, "use_qk_norm": False, "swiglu_clamp": False, "origin_layer_id": None,
+        }, name=f"Softmax+MoE 层 {blk_i+1}")
+        b.link(prev, "out", att, "hidden")
+        prev = att
+        y += 200
+    fn = b.add("rms_norm", "fn", x, y)
+    lm = b.add("lm_head", "lm", x, y + 140, params={"vocab_size": 32000, "tie_embeddings": True})
+    b.link(prev, "out", fn, "in")
+    b.link(fn, "out", lm, "hidden")
+    return b.build()
+
+
 def get_presets():
     return [
         {"id": "loop_lm", "name": "LoopLM 循环深度示例 (共享权重循环)", "desc": "共享 2 层 MoE 循环体迭代 4 次，内部注入循环步序嵌入；可从 V5 继承内层权重。", "graph": preset_loop_lm()},
         {"id": "diffusion_lm", "name": "掩码扩散语言模型 (LLaDA 风格双向)", "desc": "全双向注意力（非因果掩码）主干，输出全词表 logits，配 generate_diffusion 迭代解掩码。", "graph": preset_diffusion_lm()},
         {"id": "latent_diffusion", "name": "潜变量 DiT 扩散去噪示例", "desc": "input_latent(z_t) + 时间步嵌入 t + 双向注意力混合块 + noise_pred_head(64通道)，支持 MSE 去噪损失与 DDIM 采样。", "graph": preset_latent_diffusion()},
         {"id": "from_scratch", "name": "从零纯积木示例 (无现成Transformer块)", "desc": "不用任何现成组合块：显式输入源 + LayerNorm/Linear/Conv1D/Sigmoid/门控相乘/表达式 拼出自定义块 + 纯注意力子层，演示平地起高楼。", "graph": preset_from_scratch()},
+        {"id": "hybrid_delta", "name": "Gated DeltaNet 混合架构 (BabyLM 笔记相关)", "desc": "交替 Gated DeltaNet 线性循环层与 Softmax+MoE 层，对应笔记中 DeltaNet/混合架构对照实验。", "graph": preset_hybrid_delta()},
         {"id": "playground", "name": "多模态实验台 · 紧凑全要素 (新手推荐)", "desc": "仅 6 层一屏看清：视觉+音频 ctx 注入、跨层跳连、多路并联融合、256 瓶颈旁路、MTP 与 64D VRM 动作层桥。", "graph": preset_playground()},
         {"id": "v5", "name": "Nightmare V5 · 1.5B MoE (64k 词表)", "desc": "当前主力模型：16 层、前 3 层哈希路由、8 专家 top-2 + 1 共享专家。100% 继承 V5 权重。", "graph": preset_v5()},
         {"id": "v5_vision", "name": "V5 + 视觉识别外挂 (零干扰接入)", "desc": "ViT 视觉编码器冻结主干，通过零初始化门控交叉注意力接入第 4/9 层；初始文本表现与 V5 完全一致。", "graph": preset_v5_vision()},

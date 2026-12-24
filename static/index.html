@@ -11,35 +11,44 @@
     <button id="btn-toggle-left" class="btn icon-only" title="展开/收起左侧 组件库与全局参数 面板">☰</button>
     <div class="brand">
       <div class="brand-logo">M</div>
-      <div>
-        <div class="brand-title">Matrix Studio <span>矩阵工坊</span></div>
-        <div class="brand-sub">MiniMind / Nightmare 可视化架构设计器</div>
-      </div>
+      <div class="brand-title">Matrix Studio</div>
     </div>
     <div class="top-group preset-group">
       <select id="preset-select" title="选择预设架构"></select>
       <button id="btn-load-preset" class="btn">载入预设</button>
-      <button id="btn-block-builder" class="btn btn-accent" title="用现成 Transformer / 矩阵权重块 / 循环块快速搭中层架构并调宽度规模">块生成器</button>
-      <button id="btn-new-from-scratch" class="btn" title="从零新建空白画布或最小可运行骨架">+ 从零新建</button>
-      <button id="btn-import-json-design" class="btn" title="打开本地 .json 图设计文件（也可把 .json 拖进画布）">导入设计</button>
-      <button id="btn-snapshots" class="btn" title="本地命名设计版本快照">快照</button>
-      <input type="file" id="json-file-input" accept=".json,application/json" style="display:none" />
     </div>
-    <div class="top-group">
-      <button id="btn-import-pth" class="btn" title="读取本地 .pth 权重并反向生成可视化结构，或作为继承源">从权重导入</button>
-      <button id="btn-toggle-stack" class="btn" title="显示/隐藏主干层排序面板">层栈排序</button>
-      <button id="btn-auto-layout" class="btn" title="把主干层按单列整齐排布">整理布局</button>
-      <button id="btn-undo" class="btn icon-only" title="撤销 (Ctrl+Z)">↶</button>
-      <button id="btn-help" class="btn icon-only" title="使用指南与原理说明">?</button>
-    </div>
+    <details class="menu-dd">
+      <summary class="btn menu-summary"><span>文件</span><span class="menu-caret">▾</span></summary>
+      <div class="menu-pop">
+        <button id="btn-new-from-scratch" class="menu-item" title="从零新建空白画布或最小可运行骨架">+ 从零新建</button>
+        <button id="btn-import-pth" class="menu-item" title="读取本地 .pth 权重并反向生成可视化结构，或作为继承源">从权重导入</button>
+        <button id="btn-import-json-design" class="menu-item" title="打开本地 .json 图设计文件（也可把 .json 拖进画布）">导入设计</button>
+        <button id="btn-snapshots" class="menu-item" title="本地命名设计版本快照">快照</button>
+        <div class="menu-sep"></div>
+        <button id="btn-ckpt-top" class="menu-item gold-item" title="把当前页面设计的模型直接生成权重 .pth Checkpoint（可继承 V5 或随机初始化）">导出权重 .pth</button>
+        <div class="menu-sep"></div>
+        <button id="btn-undo" class="menu-item" title="撤销 (Ctrl+Z)">撤销</button>
+      </div>
+    </details>
+    <details class="menu-dd">
+      <summary class="btn menu-summary"><span>工具</span><span class="menu-caret">▾</span></summary>
+      <div class="menu-pop">
+        <button id="btn-block-builder" class="menu-item" title="用现成 Transformer / 矩阵权重块 / 循环块快速搭中层架构并调宽度规模">块生成器</button>
+        <button id="btn-toggle-stack" class="menu-item" title="显示/隐藏主干层排序面板">层栈排序</button>
+        <button id="btn-toggle-all-moe" class="menu-item">展开全部 MoE 专家</button>
+        <button id="btn-auto-layout" class="menu-item" title="把主干层按单列整齐排布">整理布局</button>
+        <div class="menu-sep"></div>
+        <button id="btn-help" class="menu-item" title="使用指南与原理说明">使用指南</button>
+      </div>
+    </details>
+    <input type="file" id="json-file-input" accept=".json,application/json" style="display:none" />
     <div class="top-spacer"></div>
     <div class="top-group right-actions">
       <div id="vram-pill" class="vram-pill" title="点击查看显存估算明细">估算显存 -- GB</div>
-      <button id="btn-verify-top" class="btn btn-accent">PyTorch 验证</button>
-      <button id="btn-ckpt-top" class="btn btn-gold" title="把当前页面设计的模型直接生成权重 .pth Checkpoint（可继承 V5 或随机初始化）">导出权重 .pth</button>
-      <button id="btn-export-top" class="btn btn-green" title="导出模型 Python 定义与训练脚本工程">导出代码工程</button>
+      <button id="btn-verify-top" class="btn btn-accent">验证</button>
+      <button id="btn-export-top" class="btn btn-gold" title="导出模型 Python 定义与训练脚本工程">导出模型</button>
       <button id="btn-toggle-right" class="btn icon-only" title="展开/收起右侧 属性与验证 面板">▤</button>
-      <button id="btn-lang-toggle" class="btn" title="Switch language / 切换语言">EN</button>
+      <button id="btn-lang-toggle" class="btn lang-btn" title="Switch language / 切换语言">中文</button>
     </div>
   </header>
 
@@ -62,6 +71,7 @@
 
     <!-- 中央画布 -->
     <div id="canvas-viewport" class="canvas-viewport">
+      <div id="onboard-bar" class="onboard-bar hidden"></div>
       <div class="canvas-toolbar">
         <div class="legend-row">
           <span class="legend-item"><i style="background:#38bdf8"></i>文本流</span>
@@ -70,7 +80,6 @@
           <span class="legend-item"><i style="background:#4ade80"></i>动作/控制</span>
           <span class="legend-item"><i style="background:#f87171"></i>维度异常</span>
         </div>
-        <div class="legend-sub">连线粗细 ∝ √维度 · 虚线 = 跨层跳连 · hidden/ctx 端口支持多线并联 · <button id="btn-toggle-all-moe" class="link-btn" style="font-size:10px">展开全部 MoE 专家</button></div>
       </div>
       <div class="zoom-bar">
         <button id="btn-zoom-out" class="zoom-btn" title="缩小">−</button>
@@ -139,10 +148,10 @@
     <!-- 右侧栏 -->
     <aside class="right-panel">
       <div class="rtabs">
-        <button class="rtab active" data-rtab="props">属性·矩阵</button>
-        <button class="rtab" data-rtab="check">检查·显存</button>
-        <button class="rtab" data-rtab="verify">PyTorch验证</button>
-        <button class="rtab" data-rtab="export">权重·导出</button>
+        <button class="rtab active" data-rtab="props">属性</button>
+        <button class="rtab" data-rtab="check">验证</button>
+        <button class="rtab" data-rtab="export">导出</button>
+        <button class="rtab" data-rtab="verify" style="display:none">PyTorch验证</button>
       </div>
       <div id="rtab-props" class="rtab-body active"></div>
       <div id="rtab-check" class="rtab-body"></div>
@@ -316,6 +325,7 @@
         <button class="icon-btn" data-close-modal="modal-help">×</button>
       </div>
       <div class="modal-body help-content">
+        <div class="lang-zh">
         <h4>1. 核心概念：维度 → 连线宽度与矩阵图</h4>
         <p>每条连线代表一个张量流，<b>线的粗细随最后一维特征维度 D 增长（按 √D 缩放）</b>，连线上的数字标签直接标出 D。选中一个 <code>Transformer 主干层</code>，右侧面板会展开它内部的 <b>Q/K/V/O 投影矩阵尺寸、MoE 专家矩阵阵列（top-k 高亮 + 共享专家）、路由门控</b> 图。</p>
         <h4>2. 三种调整层顺序的方式</h4>
@@ -343,13 +353,37 @@
           <li>在 <b>权重·导出</b> 用源 <code>.pth</code> 继承生成新初始权重（绝不覆盖源文件），再导出 <code>model_custom.py</code> + <code>migrate_weights.py</code> + <code>train_custom.py</code> 到文件夹。</li>
         </ol>
         <p class="muted-small">快捷键：Delete 删除选中节点/连线 · Ctrl+D 克隆选中节点 · Ctrl+Z 撤销 · Esc 取消连线/取消选中</p>
+        </div>
+
+          <div class="lang-en">
+            <h4>1. Core idea: width on canvas = matrix size, wire thickness = dimension</h4>
+            <p>Every wire is a tensor stream. <b>Wire thickness scales with feature dimension D (√D)</b> and the number badge shows D directly. Click a block to inspect its internal <b>Q/K/V/O matrices, MoE expert arrays (top-k highlighted + shared experts) and router gate</b> on the right.</p>
+            <h4>2. Three ways to reorder layers</h4>
+            <ul>
+              <li>Open <b>Tools → Layer Order</b> to drag rows or click ↑ / ↓.</li>
+              <li>Use the <b>↑ / ↓</b> buttons on a node's header to move it in the execution chain.</li>
+              <li>Dragging a card freely only moves it visually; click <b>Chain in Order</b> or <b>Align Column</b> in the stack panel to rewire or align.</li>
+            </ul>
+            <p>Each block keeps <code>origin_layer_id</code> (its original layer index). Reordering does not change it, so weight inheritance still maps each block to its own trained weights.</p>
+            <h4>3. Attach vision / audio plugins</h4>
+            <ul>
+              <li><b>Easiest: wire an encoder output to a block's left <code>ctx</code> port.</b> This adds a gated cross-attention sublayer with zero-init <code>tanh(0)=0</code> gate, so pretrained text behavior is undisturbed at attach time.</li>
+              <li><b>Alternative:</b> use a standalone cross-attention adapter in the main chain, or Token Concat Injection (LLaVA-style prepend) — LM Head trims non-text positions automatically.</li>
+              <li>When no image/audio is passed to <code>forward(...)</code>, encoders output nothing and the model runs text-only.</li>
+            </ul>
+            <h4>4. Widths, skips, parallel inputs and blocks</h4>
+            <p><code>hidden</code>, <code>ctx</code> and linear input ports accept <b>multiple incoming wires</b> (skip wires render dashed). Choose sum / weighted / mean / concat+proj fusion in the block's Inspect tab. Use <b>Tools → Block Builder</b> to spawn Transformer, matrix, loop or DiT denoising blocks with custom D, inner width and wiring style.</p>
+            <h4>5. MoE experts, verification &amp; checkpoints</h4>
+            <p>Expand any MoE card to see every expert's G/U/D matrices, or run a real mmap router test on a V5 checkpoint. <b>Verify</b> runs full-size meta-device parameter checks plus scaled CPU forward/backward, diffusion unmasking or DDIM sampler loops. <b>Export Model</b> generates new weight checkpoints (.pth / .safetensors, inheriting source weights or fresh init) alongside a <code>.graph.json</code> topology file that restores your exact wiring 100%, plus a standalone PyTorch project.</p>
+            <p class="muted-small">Shortcuts: Delete remove · Ctrl+D clone · Ctrl+Z undo · Shift+drag marquee select · Esc cancel wire / selection</p>
+          </div>
       </div>
     </div>
   </div>
 
   <div id="toasts" class="toasts"></div>
 
-  <script src="/static/i18n.js"></script>
+  <script src="/static/t_i18n.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

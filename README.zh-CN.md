@@ -5,11 +5,22 @@
 > 像图形化编程一样从白纸拼出自己的大模型 / MoE 架构，然后直接导出可继承预训练参数的新权重 Checkpoint（`.pth` / `.safetensors`）。
 > 纯 Python + 原生网页（**零 npm 构建**），模型运行时**只依赖 PyTorch**。
 
-![Matrix Studio 界面](docs/images/poster_1_hero.png)
+![Matrix Studio 中文界面与海报](docs/images/poster_zh_1_hero.png)
+
+<details>
+<summary><b>更多中文宣传海报（MoE 专家内视、DeltaNet 混合架构与中层块）</b></summary>
+
+![MoE 专家与路由实测](docs/images/poster_zh_2_moe.png)
+![不止 Transformer：Loop、扩散、DeltaNet](docs/images/poster_zh_3_blocks.png)
+</details>
 
 Matrix Studio 是一个开源的**图形化编程式大模型架构与权重组装工作台**。你可以从完全空白的画布出发，拼装现成 Transformer 块或宽度可调的矩阵权重块，把自定义子图打包成权重共享的循环块（LoopLM 式），用零初始化门控接入视觉/音频外挂，或者搭建掩码扩散语言模型与潜变量 DiT 去噪模型——并且从已有 checkpoint 继承可复用权重，不用手写繁琐的 `nn.Module` 胶水代码。
 
-项目源自 [Nightmare](https://github.com/eerrtty2-bili/NightmareV5) / [MiniMind](https://github.com/jingyaogong/minimind) 生态。**程序界面默认英文**，点击顶栏右上角的 **`中文`** 按钮可随时无损切换到中文（浏览器自动记住选择）。
+项目源自 [Nightmare](https://github.com/eerrtty2-bili/NightmareV5) / [MiniMind](https://github.com/jingyaogong/minimind) 生态。**程序界面默认纯英文**，点击顶栏右上角的 **`中文`** 按钮可切换到纯中文界面（源码级模板翻译 + 后端数据映射，不再中英文混杂；浏览器自动记住选择）。
+
+- **第一性原理精简 UI**：右侧只保留 3 个标签（属性 / 验证 / 导出），次要操作收进顶栏「文件 / 工具」下拉菜单；左侧积木手风琴折叠、全局超参默认 4 个核心项、块参数常用 5 项 + 高级折叠，画布底部迷你图例不再遮挡节点。
+- **14 套预设与新增积木**：新增原生 **Gated DeltaNet** 线性循环节点（`delta_block`）与 **Gated DeltaNet + Softmax MoE 混合架构预设**（`hybrid_delta`），Transformer 块支持**滑动窗口注意力**（`mask_mode=sliding` + `window_size`）。
+- **架构适配参考**：对阅读笔记中 BabyLM、Ark、MSA2、Ledger、Adam-mini、Theta、3FS、Qwen4 专家剪枝等方向的逐项适配分析见 **[docs/architecture_adaptation.md](docs/architecture_adaptation.md)**。推广短文案与配图说明见 [docs/promo_copy.md](docs/promo_copy.md) / [English](docs/promo_copy_en.md)。
 
 ---
 

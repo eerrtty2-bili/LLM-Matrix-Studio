@@ -50,9 +50,10 @@ def repeat_kv(x, n_rep: int):
 
 
 class Attention(nn.Module):
-    def __init__(self, hidden_size, num_heads, num_kv_heads, head_dim, use_qk_norm=True, rms_eps=1e-6, dropout=0.0, mask_mode='causal'):
+    def __init__(self, hidden_size, num_heads, num_kv_heads, head_dim, use_qk_norm=True, rms_eps=1e-6, dropout=0.0, mask_mode='causal', window_size=128):
         super().__init__()
         self.mask_mode = mask_mode
+        self.window_size = int(window_size or 128)
         self.n_local_heads = num_heads
         self.n_local_kv_heads = num_kv_heads
         self.n_rep = num_heads // num_kv_heads
@@ -85,7 +86,14 @@ class Attention(nn.Module):
         xv = repeat_kv(xv, self.n_rep)
         dp = self.dropout if self.training else 0.0
         is_causal_flag = (getattr(self, "mask_mode", "causal") != "bidirectional")
-        if attention_mask is None or bool(torch.all(attention_mask == 1)):
+        if self.mask_mode == "sliding":
+            w = max(1, int(self.window_size))
+            idx = torch.arange(seq_len, device=x.device)
+            keep = ((idx[None, :] <= idx[:, None]) & (idx[None, :] > idx[:, None] - w))[None, None, :, :]
+            if attention_mask is not None:
+                keep = keep & attention_mask[:, None, None, :].bool()
+            out = F.scaled_dot_product_attention(xq, xk, xv, attn_mask=keep, dropout_p=dp)
+        elif attention_mask is None or bool(torch.all(attention_mask == 1)):
             out = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=dp, is_causal=is_causal_flag)
         else:
             if is_causal_flag:
@@ -239,6 +247,52 @@ class Conv1dSeq(nn.Module):
             y = torch.tanh(y)
         return y
 
+
+
+
+class DeltaLinearBlock(nn.Module):
+    """Gated DeltaNet 风格的门控 Delta 线性循环层（纯 PyTorch 序列递推参考实现）。"""
+
+    def __init__(self, d, num_heads=4, head_dim=None, residual=True):
+        super().__init__()
+        self.d = int(d)
+        self.h = max(1, int(num_heads or 4))
+        self.hd = int(head_dim or max(1, self.d // self.h))
+        self.residual = bool(residual)
+        inner = self.h * self.hd
+        self.norm = RMSNorm(self.d, eps=1e-6)
+        self.q_proj = nn.Linear(self.d, inner, bias=False)
+        self.k_proj = nn.Linear(self.d, inner, bias=False)
+        self.v_proj = nn.Linear(self.d, inner, bias=False)
+        self.beta_proj = nn.Linear(self.d, self.h, bias=False)
+        self.decay_proj = nn.Linear(self.d, self.h, bias=False)
+        self.gate_proj = nn.Linear(self.d, inner, bias=False)
+        self.o_proj = nn.Linear(inner, self.d, bias=False)
+
+    def forward(self, x):
+        b, l, _ = x.shape
+        h_in = self.norm(x)
+        q = self.q_proj(h_in).view(b, l, self.h, self.hd).transpose(1, 2).float()
+        k = F.normalize(self.k_proj(h_in).view(b, l, self.h, self.hd).transpose(1, 2).float(), dim=-1)
+        v = self.v_proj(h_in).view(b, l, self.h, self.hd).transpose(1, 2).float()
+        beta = torch.sigmoid(self.beta_proj(h_in)).view(b, l, self.h).transpose(1, 2).float()
+        decay = torch.exp(-F.softplus(self.decay_proj(h_in))).view(b, l, self.h).transpose(1, 2).float()
+
+        S = torch.zeros((b, self.h, self.hd, self.hd), device=x.device, dtype=torch.float32)
+        outs = []
+        for t in range(l):
+            g_t = decay[:, :, t].view(b, self.h, 1, 1)
+            S = g_t * S
+            k_t = k[:, :, t, :]
+            v_t = v[:, :, t, :]
+            v_pred = torch.einsum("bhk,bhkv->bhv", k_t, S)
+            err = v_t - v_pred
+            S = S + beta[:, :, t].view(b, self.h, 1, 1) * k_t.unsqueeze(-1) * err.unsqueeze(-2)
+            o_t = torch.einsum("bhk,bhkv->bhv", q[:, :, t, :], S)
+            outs.append(o_t)
+        o = torch.stack(outs, dim=2).transpose(1, 2).reshape(b, l, self.h * self.hd)
+        y = self.o_proj(o.to(dtype=x.dtype) * torch.sigmoid(self.gate_proj(h_in)))
+        return (x + y) if self.residual else y
 
 
 class MatrixBlock(nn.Module):
@@ -406,7 +460,7 @@ class TransformerBlock(nn.Module):
             d, layer_cfg["num_attention_heads"], layer_cfg["num_key_value_heads"],
             layer_cfg["head_dim"], layer_cfg.get("use_qk_norm", True),
             layer_cfg.get("rms_norm_eps", 1e-6), layer_cfg.get("dropout", 0.0),
-            layer_cfg.get("mask_mode", "causal"),
+            layer_cfg.get("mask_mode", "causal"), layer_cfg.get("window_size", 128),
         )
         self.input_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6))
         self.post_attention_layernorm = RMSNorm(d, eps=layer_cfg.get("rms_norm_eps", 1e-6)) if self.ffn_type != "none" else None
@@ -815,6 +869,12 @@ class GraphModel(nn.Module):
                 ig_raw = p.get("inner_graph") or default_loop_inner_graph(d_in)
                 mod = LoopBlock(ig_raw, d_in, num(p.get("loop_count"), 4), p.get("share_weights") is not False,
                                 p.get("add_step_embed") is not False, globals_ref=self.g)
+            elif t == "delta_block":
+                m_in = self._input_meta(analysis, nid, "hidden")
+                d_in = m_in["dim"] if m_in else num(self.g.get("hidden_size"), 512)
+                h_n = num(p.get("num_heads"), 4) if p.get("num_heads") not in (None, "") else 4
+                hd_n = num(p.get("head_dim"), 0) if p.get("head_dim") not in (None, "") else max(1, d_in // h_n)
+                mod = DeltaLinearBlock(d_in, h_n, hd_n, p.get("residual") is not False)
             elif t == "matrix_block":
                 from graph_schema import matrix_block_dims
                 m_in = self._input_meta(analysis, nid, "hidden")
@@ -837,7 +897,7 @@ class GraphModel(nn.Module):
                     "swiglu_clamp": bool(p.get("swiglu_clamp") if p.get("swiglu_clamp") is not None else self.g.get("swiglu_clamp", True)),
                     "rms_norm_eps": eps, "dropout": float(self.g.get("dropout", 0.0)),
                     "ctx_dim": m_ctx["dim"] if m_ctx else None,
-                    "mask_mode": p.get("mask_mode") or "causal",
+                    "mask_mode": p.get("mask_mode") or "causal", "window_size": num(p.get("window_size"), 128),
                     "block_style": p.get("block_style") or "serial",
                     "norm_pos": p.get("norm_pos") or "pre",
                     "ctx_heads": num(p.get("ctx_heads"), 8),
@@ -1016,6 +1076,8 @@ class GraphModel(nn.Module):
                 cmap[nid] = "lm_head"
             elif t == "matrix_block":
                 cmap[nid] = f"matrix_blocks.{nid}"
+            elif t == "delta_block":
+                cmap[nid] = f"delta_blocks.{nid}"
             elif t == "loop_block":
                 cmap[nid] = f"loop_blocks.{nid}"
             elif t == "mtp_head":
@@ -1091,6 +1153,8 @@ class GraphModel(nn.Module):
                 values[(nid, "out")] = out
             elif t == "loop_block":
                 values[(nid, "out")] = mod(in_v.get("hidden"), 0, pixel_values, audio_mel, timesteps)
+            elif t == "delta_block":
+                values[(nid, "out")] = mod(in_v.get("hidden"))
             elif t == "matrix_block":
                 values[(nid, "out")] = mod(in_v.get("hidden"))
             elif t == "transformer_block":

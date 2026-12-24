@@ -38,6 +38,7 @@ MULTI_INPUT_PORTS = {
     ("transformer_block", "ctx"),
     ("linear_proj", "in"),
     ("matrix_block", "hidden"),
+    ("delta_block", "hidden"),
     ("cross_attn_adapter", "hidden"),
     ("cross_attn_adapter", "context"),
 }
@@ -81,7 +82,8 @@ NODE_SPECS = {
         "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
         "params": [
             {"key": "ffn_type", "label": "FFN 类型", "type": "select", "options": FFN_OPTIONS, "default": "moe"},
-            {"key": "mask_mode", "label": "注意力掩码 (扩散/BERT 选双向)", "type": "select", "default": "causal", "options": [{"value": "causal", "label": "因果单向 Causal (LLM 默认)"}, {"value": "bidirectional", "label": "双向全注意力 Bidirectional (扩散LM/DiT)"}]},
+            {"key": "mask_mode", "label": "注意力掩码 (因果/双向/滑窗)", "type": "select", "default": "causal", "options": [{"value": "causal", "label": "因果单向 Causal"}, {"value": "bidirectional", "label": "双向 Bidirectional (扩散)"}, {"value": "sliding", "label": "滑动窗口因果 Sliding Window"}]},
+            {"key": "window_size", "label": "滑窗大小 window_size (仅 sliding 时)", "type": "number", "default": 128},
             {"key": "block_style", "label": "块内连接方式 (串行 / 并行残差)", "type": "select", "default": "serial", "options": [{"value": "serial", "label": "串行残差 (标准 Transformer)"}, {"value": "parallel", "label": "并行残差 (Attn 与 FFN 并联, PaLM 风格)"}]},
             {"key": "norm_pos", "label": "Norm 位置 (Pre / Post)", "type": "select", "default": "pre", "options": [{"value": "pre", "label": "Pre-Norm 前置归一化 (主流)"}, {"value": "post", "label": "Post-Norm 后置归一化 (原版 GPT)"}]},
             {"key": "fusion_mode", "label": "多路输入融合方式 (hidden 接多根线时)", "type": "select", "options": FUSION_MODE_OPTIONS, "default": "sum"},
@@ -516,6 +518,31 @@ def default_loop_inner_graph(d=None):
         ],
     }
     return ig
+
+
+NODE_SPECS["delta_block"] = {
+    "label": "线性循环层 Gated DeltaNet (无FFN)",
+    "category": "backbone", "color": "#2dd4bf",
+    "desc": "Gated DeltaNet 风格门控 Delta 线性循环注意力（自带残差，无 FFN）。固定大小矩阵状态 S，适合与 Softmax 层混排成混合架构（参考 BabyLM Gated DeltaNet 对比思路）。纯 PyTorch 参考实现，无外部核依赖。",
+    "inputs": [{"id": "hidden", "label": "hidden", "side": "top", "required": True}],
+    "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+    "params": [
+        {"key": "hidden_size", "label": "隐藏维度 D (留空跟随输入)", "type": "number", "nullable": True, "default": None},
+        {"key": "num_heads", "label": "循环头数 heads", "type": "number", "nullable": True, "default": 4},
+        {"key": "head_dim", "label": "每头 K/Q/V 维度", "type": "number", "nullable": True, "default": None},
+        {"key": "residual", "label": "残差连接", "type": "boolean", "default": True},
+    ],
+}
+
+
+def delta_block_params(p, in_d, g):
+    d = num(p.get("hidden_size"), 0) if p.get("hidden_size") not in (None, "") else int(in_d or g.get("hidden_size", 512))
+    h = num(p.get("num_heads"), 4) if p.get("num_heads") not in (None, "") else 4
+    hd = num(p.get("head_dim"), 0) if p.get("head_dim") not in (None, "") else max(1, d // max(1, h))
+    # q/k/v/gate 四个 d→inner 投影 + beta/decay 两个 d→h 投影 + o_proj (inner→d) + norm(D)，全部 bias=False
+    inner = h * hd
+    return (d * inner) * 4 + (d * h) * 2 + (inner * d) + d
+
 
 def default_globals(overrides=None):
     g = dict(DEFAULT_GLOBALS)
@@ -1275,6 +1302,19 @@ def analyze_graph(graph):
             else:
                 out_meta[nid]["out"] = meta("hidden", 64)
             ns.update(params_total=0, params_trainable=0, active_params=0)
+        elif t == "delta_block":
+            m_in = first_in(nid, "hidden")
+            d_in = m_in["dim"] if m_in else num(g["hidden_size"])
+            d_out = num(p.get("hidden_size"), 0) if p.get("hidden_size") not in (None, "") else d_in
+            if d_out != d_in:
+                issues.append({"level": "warning", "node_id": nid, "edge_id": None, "message": f"线性循环层残差要求输入输出同宽：当前输入 {d_in} 设定输出 {d_out}，已按输入宽 {d_in} 对齐"})
+                d_out = d_in
+            h_n = num(p.get("num_heads"), 4) if p.get("num_heads") not in (None, "") else 4
+            fusion_p = add_fusion_plan(nid, "hidden", "mix", p.get("fusion_mode") or "sum", target_dim=d_in) 
+            # delta_block 参数引用用 pval 映射 hidden_size 显式值，运行时对齐
+            pt = delta_block_params(dict(p, hidden_size=d_out), d_in, g) + fusion_p
+            ns.update(params_total=pt, params_trainable=pt, active_params=pt, extra={"delta_heads": h_n, "d_out": d_out})
+            out_meta[nid]["out"] = meta("hidden", d_out, m_in["seq"] if m_in else None, m_in["modality"] if m_in else "text", m_in["prefix_len"] if m_in else 0, m_in["suffix_len"] if m_in else 0)
         elif t == "matrix_block":
             m_in = first_in(nid, "hidden")
             d_in = m_in["dim"] if m_in else num(g["hidden_size"])

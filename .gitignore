@@ -24,3 +24,6 @@ Thumbs.db
 .vscode/
 .claude/
 *.log
+
+# Local high-res raw screenshots used for poster compositing
+docs/images/raw/

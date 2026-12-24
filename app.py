@@ -161,6 +161,11 @@ def make_scaled_graph(graph, cap_hidden=128, cap_vocab=2048):
                 p["proj_hidden"] = 64
             if p.get("projector_out") not in (None, ""):
                 p["projector_out"] = f(p["projector_out"])
+        elif t == "delta_block":
+            if p.get("hidden_size") not in (None, ""):
+                p["hidden_size"] = f(p["hidden_size"])
+            p["num_heads"] = max(1, min(int(p.get("num_heads") or 4), 4))
+            p["head_dim"] = max(8, min(int(p.get("head_dim") or 32), 32))
         elif t == "matrix_block":
             if p.get("out_dim") not in (None, ""):
                 p["out_dim"] = f(p["out_dim"])
