@@ -49,7 +49,7 @@ Tweak expert count E, top-k, expert intermediate dim or shared experts and watch
 
 **Loops, masked diffusion LMs, latent DiT and Gated DeltaNet hybrids — built on a visual canvas.**
 
-Matrix Studio ships with 14 presets, including:
+Matrix Studio ships with 15 presets, including:
 - Weight-shared LoopLM blocks (pack/unpack custom subgraphs into recurrent loops, adjustable iteration count T)
 - LLaDA-style bidirectional masked diffusion LMs (with iterative unmasking sampler test)
 - Latent DiT denoising chains (`z_t` + timestep condition + bidirectional blocks + noise head, with DDIM loop test)
@@ -63,3 +63,18 @@ Build top-down with the Block Builder dialog (set D, inner_dim, serial/parallel 
 
 - "Graphical programming for LLM architectures: drag blocks, wire tensor dimensions, inspect every MoE expert, and export a real weight checkpoint. Open source, pure Python, zero npm build."
 - "A node editor for designing neural network topologies and exporting `.pth` / `.safetensors` weights — not just viewing them."
+
+---
+
+## Short post 4 — NNT update (with `poster_en_3_blocks.png`)
+
+**Just read about Nagoya University's NNT (Neural Network of Transformers) — 64 Transformer cells wired into a network sharing one block — so I added it as a native visual block in Matrix Studio.**
+
+Looped Transformers squeeze everything into one recurrent state; NNT gives each grid cell its own state, runs synchronous passes and passes messages over a learned linear channel.
+
+In Matrix Studio you can now load the **NNT preset** (or drag an `NNT Cell Network Block` from the palette) and:
+- Change `rows`, `cols`, `passes P`, and shared vs per-cell blocks on the right;
+- Switch `channel_mode` between the paper's **communication subspace** (scaled copies + rank-r maps), **same-position attention** control and **no-channel** ablation;
+- Click Verify to run meta parameter checks + CPU forward/backward, then export a real `.pth` / `.safetensors` checkpoint. The node card even draws the cell grid for you (bottom layer cyan, top readout row purple).
+
+Caveat per the authors: NNT's big gains are on specific length-generalization tasks, and LM training throughput was reported 5–13× lower — great for structural ablations and prototyping right on your machine.

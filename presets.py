@@ -732,12 +732,35 @@ def preset_hybrid_delta():
     return b.build()
 
 
+def preset_nnt():
+    """NNT（Neural Network of Transformers）单元网络示例：4×4 网格共享 1 个块 + 通信子空间通道。"""
+    b = GraphBuilder({
+        "hidden_size": 256, "vocab_size": 32000, "seq_len": 256,
+        "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 64,
+        "intermediate_size": 1024, "swiglu_clamp": False,
+    }, "NNT 单元网络示例 (Neural Network of Transformers · 共享块网格)")
+    x = 640
+    emb = b.add("embed_tokens", "emb", x, 20, name="词嵌入输入 E(x)")
+    nnt = b.add("nnt_block", "nnt_core", x, 220, name="NNT 4×4 共享网络 (P=6)", params={
+        "hidden_size": None, "grid_rows": 4, "grid_cols": 4, "passes": 6,
+        "num_heads": 4, "head_dim": 64, "cell_inter_dim": None,
+        "share_weights": True, "channel_mode": "subspace", "rank": 1, "origin_layer_id": None,
+    })
+    fn = b.add("rms_norm", "fn", x, 500)
+    lm = b.add("lm_head", "lm", x, 640, params={"vocab_size": 32000, "tie_embeddings": False}, name="LM 输出头")
+    b.link(emb, "out", nnt, "hidden")
+    b.link(nnt, "out", fn, "in")
+    b.link(fn, "out", lm, "hidden")
+    return b.build()
+
+
 def get_presets():
     return [
         {"id": "loop_lm", "name": "LoopLM 循环深度示例 (共享权重循环)", "desc": "共享 2 层 MoE 循环体迭代 4 次，内部注入循环步序嵌入；可从 V5 继承内层权重。", "graph": preset_loop_lm()},
         {"id": "diffusion_lm", "name": "掩码扩散语言模型 (LLaDA 风格双向)", "desc": "全双向注意力（非因果掩码）主干，输出全词表 logits，配 generate_diffusion 迭代解掩码。", "graph": preset_diffusion_lm()},
         {"id": "latent_diffusion", "name": "潜变量 DiT 扩散去噪示例", "desc": "input_latent(z_t) + 时间步嵌入 t + 双向注意力混合块 + noise_pred_head(64通道)，支持 MSE 去噪损失与 DDIM 采样。", "graph": preset_latent_diffusion()},
         {"id": "from_scratch", "name": "从零纯积木示例 (无现成Transformer块)", "desc": "不用任何现成组合块：显式输入源 + LayerNorm/Linear/Conv1D/Sigmoid/门控相乘/表达式 拼出自定义块 + 纯注意力子层，演示平地起高楼。", "graph": preset_from_scratch()},
+        {"id": "nnt", "name": "NNT 神经网络 Transformer (64 单元共享块思想)", "desc": "名古屋大学 NNT 结构：网格状单元各自保留状态、同步迭代多轮并通过可学习线性通道交换消息；默认 4×4 便于演示，可在右侧改成论文 8×8 与 P=12。支持切换共享/独立块与三种通道消融。", "graph": preset_nnt()},
         {"id": "hybrid_delta", "name": "Gated DeltaNet 混合架构 (BabyLM 笔记相关)", "desc": "交替 Gated DeltaNet 线性循环层与 Softmax+MoE 层，对应笔记中 DeltaNet/混合架构对照实验。", "graph": preset_hybrid_delta()},
         {"id": "playground", "name": "多模态实验台 · 紧凑全要素 (新手推荐)", "desc": "仅 6 层一屏看清：视觉+音频 ctx 注入、跨层跳连、多路并联融合、256 瓶颈旁路、MTP 与 64D VRM 动作层桥。", "graph": preset_playground()},
         {"id": "v5", "name": "Nightmare V5 · 1.5B MoE (64k 词表)", "desc": "当前主力模型：16 层、前 3 层哈希路由、8 专家 top-2 + 1 共享专家。100% 继承 V5 权重。", "graph": preset_v5()},

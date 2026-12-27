@@ -349,7 +349,7 @@
   }
 
   const PALETTE_GROUPS = [
-    { title: "现成与中层块 (推荐直接改宽度)", types: ["transformer_block", "matrix_block", "loop_block", "embed_tokens"] },
+    { title: "现成与中层块 (推荐直接改宽度)", types: ["transformer_block", "matrix_block", "loop_block", "nnt_block", "embed_tokens"] },
     { title: "扩散与条件积木", types: ["input_latent", "timestep_embed", "noise_pred_head"] },
     { title: "显式输入源", types: ["src_ids", "src_image", "src_audio"] },
     { title: "原子积木与表达式 (自由拼内部)", types: ["layer_norm", "activation", "conv1d_seq", "linear_proj", "binary_op", "expr_node", "dropout"] },
@@ -558,6 +558,28 @@
         body: `<div class="matrix-bars">${barRow("in", di, mx, "#64748b", di)}${barRow("mid", mi, mx, "#60a5fa", mi)}${barRow("out", do_, mx, "#34d399", do_)}</div>`,
         shapeText,
       };
+    }
+    if (n.type === "nnt_block") {
+      const gr = Math.max(1, Math.min(Number(p.grid_rows || 4), 8));
+      const gc = Math.max(1, Math.min(Number(p.grid_cols || 4), 8));
+      const sh = p.share_weights !== false;
+      const cm = p.channel_mode || "subspace";
+      let cellsHtml = "";
+      for (let r = 0; r < gr; r++) {
+        for (let c = 0; c < gc; c++) {
+          const bg = r === gr - 1 ? "#38bdf8" : (r === 0 ? "#a78bfa" : "#475569");
+          const op = r === gr - 1 || r === 0 ? "0.95" : "0.85";
+          cellsHtml += `<span style="width:11px;height:11px;border-radius:2px;background:${bg};opacity:${op};display:inline-block" title="L${gr - r}c${c}"></span>`;
+        }
+      }
+      const badges = `<span class="nbadge" style="color:#fdba74;border-color:rgba(251,146,60,.35)">${gr}×${gc} ${esc(T("单元网格"))}</span>`
+        + `<span class="nbadge cyan">${esc(T(sh ? "共享单元块" : "独立单元块"))}</span>`
+        + `<span class="nbadge violet">${esc(T(cm === "subspace" ? "子空间通道" : (cm === "attention" ? "注意力通道" : "无通道")))}</span>`;
+      const body = `<div style="background:#0b1526;border:1px solid rgba(148,163,184,.14);border-radius:6px;padding:6px 4px;margin-bottom:5px">
+          <div style="display:grid;grid-template-columns:repeat(${gc}, 11px);gap:3px;justify-content:center">${cellsHtml}</div>
+        </div>
+        <div class="muted-small" style="text-align:center;font-size:10px"><b>P = ${Number(p.passes || 8)}</b> · ${esc(T("每轮底部注入并重缩放"))}</div>`;
+      return { badges, body, shapeText };
     }
     if (n.type === "loop_block") {
       const loopT = p.loop_count || 4;
@@ -1225,6 +1247,34 @@
     renderExportTabStatic();
   }
 
+  function nntInspectorHtml(n, anNode) {
+    const p = n.params || {};
+    const ex = anNode?.extra || {};
+    const gr = Number(p.grid_rows || 4), gc = Number(p.grid_cols || 4);
+    const N = gr * gc, ps = Number(p.passes || 8);
+    const sh = p.share_weights !== false;
+    const cm = p.channel_mode || "subspace";
+    const kv = (k, v) => `<div class="kv-row"><span class="k">${esc(T(k))}</span><span class="v">${esc(String(v))}</span></div>`;
+    let chanRows = "";
+    if (cm === "subspace") {
+      chanRows = kv("缩放拷贝有向边", ex.K_sc ?? "—") + kv("秩一映射有向对", (ex.K_rk ?? "—") + " (r=" + Number(p.rank || 1) + ")");
+    } else if (cm === "attention") {
+      chanRows = kv("通道类型", T("同位置 softmax 注意力（对照）"));
+    } else {
+      chanRows = kv("通道类型", T("无跨单元消息（仅自身+下层）"));
+    }
+    const warn = ps < gr ? `<div class="issue-item warning" style="margin-top:8px">${esc(T("提示：passes 小于网格层数时信号尚未传到顶层，建议将轮数 P 调至不小于 rows。"))}</div>` : "";
+    return `<div class="card"><div class="card-title">${esc(T("NNT 单元网络与通道拓扑"))}</div>`
+      + kv("网格单元总数", gr + " × " + gc + " = " + N)
+      + kv("单元块权重方式", sh ? T("全部共享 1 个块") : T("每单元独立块 (共 N 个)"))
+      + kv("同步迭代轮数 P", ps)
+      + kv("单个单元块参数量", fmtParams(ex.cell_params || 0))
+      + chanRows
+      + `<div class="mono-box" style="font-size:10px;margin-top:8px;line-height:1.55">u_c^p = a_c·H_c^p + b_c·H_below^p + 1[bottom]·E(x) + m_c^p<br/>H_c^{p+1} = N_rms(F_c(u_c^p))<br/>y = RMSNorm(mean(H_top^P))</div>`
+      + `<div class="hint-text">${esc(T("蓝色行=底层每轮注入嵌入 x，紫色行=顶层取平均读出。自身与下层标量初值为 1，其余缩放拷贝与秩一 U 初值为 0，因此训练初期等价于分层网格后逐步学会跨单元通信。"))}</div>`
+      + warn + `</div>`;
+  }
+
   function renderInspectorProps() {
     const box = $("rtab-props");
     const prevScroll = box.scrollTop;
@@ -1256,8 +1306,9 @@
     const nodeIssues = (an?.issues || []).filter((i) => i.node_id === n.id);
 
     const PRIORITY_PARAMS = ["hidden_size", "out_dim", "inner_dim", "ffn_type", "mask_mode", "mode", "num_experts", "num_experts_per_tok", "loop_count", "share_weights", "expr", "act"];
+    const priList = n.type === "nnt_block" ? ["grid_rows", "grid_cols", "passes", "share_weights", "channel_mode", "rank", "num_heads", "hidden_size"] : PRIORITY_PARAMS;
     const sortedParams = [...spec.params].sort((a, b) => {
-      const ia = PRIORITY_PARAMS.indexOf(a.key), ib = PRIORITY_PARAMS.indexOf(b.key);
+      const ia = priList.indexOf(a.key), ib = priList.indexOf(b.key);
       return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
     });
     const renderPField = (f) => {
@@ -1288,6 +1339,7 @@
     const isMoE = n.type === "transformer_block" && (n.params?.ffn_type || "moe") !== "dense";
     const matrixHtml = n.type === "transformer_block" ? T`<div class="card"><div class="card-title">内部矩阵与专家结构图</div>${renderBlockMatrixSvg(n, anNode)}</div>`
       : n.type === "matrix_block" ? T`<div class="card"><div class="card-title">矩阵权重块内部尺寸</div>${renderMatrixBlockSvg(n, anNode)}</div>`
+      : n.type === "nnt_block" ? nntInspectorHtml(n, anNode)
       : n.type === "loop_block" ? T`<div class="card"><div class="card-title">循环体内部结构</div>
           <div class="kv-row"><span class="k">内部节点 / 边</span><span class="v">${n.params.inner_graph?.nodes?.length || 0} / ${n.params.inner_graph?.edges?.length || 0}</span></div>
           <div class="kv-row"><span class="k">每步内部参数量</span><span class="v">${fmtParams(anNode?.extra?.inner_params || 0)}</span></div>
@@ -1424,7 +1476,7 @@
     const an = state.analysis;
     const orderIdx = {};
     (an?.order || nodes.map((n) => n.id)).forEach((id, i) => { orderIdx[id] = i; });
-    const isMainType = (t) => ["transformer_block", "delta_block", "loop_block", "linear_proj", "matrix_block", "rms_norm", "layer_norm", "cross_attn_adapter", "token_concat_inject", "lm_head"].includes(t);
+    const isMainType = (t) => ["transformer_block", "delta_block", "loop_block", "nnt_block", "linear_proj", "matrix_block", "rms_norm", "layer_norm", "cross_attn_adapter", "token_concat_inject", "lm_head"].includes(t);
 
     const lmNodes = nodes.filter((n) => n.type === "lm_head").sort((a, b) => (orderIdx[a.id] ?? 0) - (orderIdx[b.id] ?? 0));
     if (!lmNodes.length) {
@@ -2680,11 +2732,14 @@
 
     const newBlocks = [];
     for (let i = 0; i < count; i++) {
-      const type = arch === "matrix" ? "matrix_block" : "transformer_block";
+      const type = arch === "matrix" ? "matrix_block" : arch === "nnt" ? "nnt_block" : "transformer_block";
       let params = {};
       const origin = originStart !== null ? originStart + i : null;
       if (type === "matrix_block") {
         params = { mode: $("bd-mmode").value, out_dim: D, inner_dim: innerD, expand_ratio: innerD / D, residual: true, pre_norm: npos === "pre", act: "silu", dropout: 0, fusion_mode: "sum" };
+      } else if (type === "nnt_block") {
+        params = { hidden_size: D, grid_rows: 4, grid_cols: 4, passes: Math.max(6, Number($("bd-loops").value) || 6),
+          num_heads: heads, head_dim: null, cell_inter_dim: null, share_weights: true, channel_mode: "subspace", rank: 1, origin_layer_id: origin };
       } else {
         params = {
           ffn_type: arch === "attention" ? "none" : ffn,
@@ -2696,7 +2751,7 @@
           use_qk_norm: true, swiglu_clamp: state.graph.globals?.swiglu_clamp !== false,
         };
       }
-      const n = createNodeDataClient(type, uid("b"), 620, 200 + i * 10, params, `${arch === "matrix" ? T("矩阵块") : arch === "loop" ? T("循环块") : T("层")} #${i + 1} (D=${D})`);
+      const n = createNodeDataClient(type, uid("b"), 620, 200 + i * 10, params, `${arch === "matrix" ? T("矩阵块") : arch === "loop" ? T("循环块") : arch === "nnt" ? T("NNT 网格块") : T("层")} #${i + 1} (D=${D})`);
       if (type === "transformer_block" && arch === "loop") {
         // 循环块内部封装一个同样配置的 Transformer 层
         n.type = "loop_block";

@@ -19,7 +19,7 @@ Matrix Studio 是一个开源的**图形化编程式大模型架构与权重组�
 项目源自 [Nightmare](https://github.com/eerrtty2-bili/NightmareV5) / [MiniMind](https://github.com/jingyaogong/minimind) 生态。**程序界面默认纯英文**，点击顶栏右上角的 **`中文`** 按钮可切换到纯中文界面（源码级模板翻译 + 后端数据映射，不再中英文混杂；浏览器自动记住选择）。
 
 - **第一性原理精简 UI**：右侧只保留 3 个标签（属性 / 验证 / 导出），次要操作收进顶栏「文件 / 工具」下拉菜单；左侧积木手风琴折叠、全局超参默认 4 个核心项、块参数常用 5 项 + 高级折叠，画布底部迷你图例不再遮挡节点。
-- **14 套预设与新增积木**：新增原生 **Gated DeltaNet** 线性循环节点（`delta_block`）与 **Gated DeltaNet + Softmax MoE 混合架构预设**（`hybrid_delta`），Transformer 块支持**滑动窗口注意力**（`mask_mode=sliding` + `window_size`）。
+- **15 套预设与新增积木**：新增原生 **Gated DeltaNet** 线性循环节点（`delta_block`）与 **Gated DeltaNet + Softmax MoE 混合架构预设**（`hybrid_delta`），Transformer 块支持**滑动窗口注意力**（`mask_mode=sliding` + `window_size`）。
 - **架构适配参考**：对阅读笔记中 BabyLM、Ark、MSA2、Ledger、Adam-mini、Theta、3FS、Qwen4 专家剪枝等方向的逐项适配分析见 **[docs/architecture_adaptation.md](docs/architecture_adaptation.md)**。推广短文案与配图说明见 [docs/promo_copy.md](docs/promo_copy.md) / [English](docs/promo_copy_en.md)。
 
 ---
@@ -95,6 +95,18 @@ Matrix Studio 是一个开源的**图形化编程式大模型架构与权重组�
 显式输入源（`input_ids`、图像、Mel、连续 `latents`）、LayerNorm、RMSNorm、激活、Dropout、时序 Conv1D、二元运算（含 MatMul）、合并节点，以及**安全张量表达式节点**（支持 `a/b/c` 与系数 `p0..p2`，AST 白名单限制，禁 import / `open` / 双下划线 / lambda）。
 
 ---
+
+
+
+### 新架构支持：NNT（Neural Network of Transformers，64 单元连成网共享一个块）
+
+![NNT 单元网络节点](docs/images/nnt_ui_zh.png)
+
+原生支持了名古屋大学 Hamdi & Sasano 2026-12 提出的 **NNT（Neural Network of Transformers）**：不再像 looped Transformer 那样把全部计算挤在一个循环状态里，而是让 `rows × cols` 个单元各自保留每 token 状态、同步迭代 `P` 轮，并通过可学习的线性通道互相传消息。
+
+- 新增原生 **`nnt_block`（NNT 单元网络块）** 与同名预设（共 **15 套预设**）：右侧可直接改网格层数 `rows`、每层单元数 `cols`、迭代轮数 `passes`（建议 `passes ≥ rows`，否则底层信号尚未传到顶层，工具会自动提醒）、是否共享同一个块，以及通道模式（论文主模型**通信子空间**：缩放拷贝 + 秩一映射、**同位置注意力**对照、**无跨单元通道**消融）。
+- 节点卡片直接画出单元网格预览；Inspector 显示缩放拷贝边数、秩一映射对数与公式 (1)(2)；支持 meta 全尺寸参数核对、CPU 缩尺前向反向验证、继承/导出权重 Checkpoint 与导出独立 PyTorch 工程。
+- 公式按论文式 (1)(2) 干净参数化实现（`d=16`、4 倍 FFN 时单个单元块参数量为 3,104，与论文一致；节点总参数不含论文为兼容门控对照而保留的未使用硬门控占位参数）。工具保证结构与参数对齐，论文的排序/加法长程泛化准确率需按对应训练协议训练后复现（作者也指出 NNT 语言建模训练吞吐比标准 Transformer 低 5–13 倍）。
 
 ## MoE 专家内视与真实路由实测
 

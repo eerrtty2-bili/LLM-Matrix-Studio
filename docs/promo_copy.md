@@ -50,7 +50,7 @@ GitHub: https://github.com/eerrtty2-bili/LLM-Matrix-Studio
 
 **不只会拼标准 Transformer：循环权重共享、扩散模型、Gated DeltaNet 都能在画布上连**
 
-最近看 BabyLM 的线性注意力讨论，顺手给 Matrix Studio 加了原生 Gated DeltaNet 块（`delta_block`）和“Gated DeltaNet + Softmax MoE”混合架构预设，以及滑动窗口注意力（`sliding` + `window_size`）。现在画布内置 14 套预设：
+最近看 BabyLM 的线性注意力讨论，顺手给 Matrix Studio 加了原生 Gated DeltaNet 块（`delta_block`）和“Gated DeltaNet + Softmax MoE”混合架构预设，以及滑动窗口注意力（`sliding` + `window_size`）。现在画布内置 15 套预设：
 
 - 标准 GQA + MoE / Hash-MoE / Dense 混排
 - LoopLM 式权重共享循环块（内部子图可解包编辑再打包，循环次数 T 随便调）
@@ -71,3 +71,18 @@ GitHub: https://github.com/eerrtty2-bili/LLM-Matrix-Studio
 
 1. 发 X / 小红书 / B站动态：首图放 `poster_zh_1_hero.png`，第二张放 `poster_zh_2_moe.png`。
 2. 发 V2EX / 知乎 / 即刻：先说明“自己做了给入门玩家和模型折腾党用的可视化模型结构编辑器，也能导出真权重”，再贴链接；诚实说明 KV 缓存加速内核类论文（如稀疏检索策略）在工具里只能搭骨架，会更得专业读者好感（详见 [architecture_adaptation.md](architecture_adaptation.md)）。
+
+---
+
+## 短文案 4：跟进 NNT 热点（配 poster_zh_3_blocks.png）
+
+**刚看到名古屋大学的 NNT（Neural Network of Transformers）——把 64 个 Transformer 单元连成网共享一个块，我把它做成可视化积木放进 Matrix Studio 了**
+
+刷到 @Zen_with_AI 总结的 NNT 论文：looped Transformer 把所有中间计算挤进一个循环状态，而 NNT 让网格里的每个单元保留自己的状态、同步迭代传消息，57K 参数就在超长排序/加法上超过了 232K 的 loop。
+
+现在打开 Matrix Studio 选 **「NNT 神经网络 Transformer」** 预设（或从积木库拖 `NNT 单元网络块`）就能直接拼这种结构：
+- 右侧直接改网格 `rows × cols`、迭代轮数 `passes`、共享一个块还是每格独立块；
+- 通道模式下拉直接切换论文三种设置：**通信子空间**（缩放拷贝+秩一映射）、**同位置注意力**对照、**无通道消融**，切一下就能点「验证」在 CPU 上跑前向+反向，再导出成新的 `.pth` 权重文件！
+- 节点卡片上还会直接画出这个小网格，蓝色是每轮注入输入的底层，紫色是最后取平均读出的顶层。
+
+当然按论文口径提醒一句：这种分布状态的优势目前主要在特定短训长测的算法任务上，语言建模训练吞吐比标准 Transformer 低 5~13 倍——拿来本地改结构做对照实验正合适。

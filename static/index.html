@@ -215,7 +215,7 @@
       <div class="modal-body">
         <div class="builder-grid">
           <div class="param-field"><label>块原型</label><select id="bd-arch">
-            <option value="transformer">现成 Transformer 块 (Dense / MoE / Hash-MoE)</option>
+            <option value="transformer">现成 Transformer 块 (Dense / MoE / Hash-MoE)</option><option value="nnt">NNT 单元网络块 (网格状态 + 通道通信)</option>
             <option value="matrix">矩阵权重块 (Linear / SwiGLU 门控，宽度可调)</option>
             <option value="attention">纯自注意力子层 (仅 Attention 无 FFN)</option>
             <option value="loop">循环迭代块 (内部 1 个 Transformer 层循环 T 次)</option>

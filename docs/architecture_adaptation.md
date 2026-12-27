@@ -18,6 +18,7 @@
 
 | 笔记来源 / 技术方向 | 适配状态 | 在 Matrix Studio 中怎么实现 | 边界说明 |
 |---|---|---|---|
+| **外部补充：NNT《Neural Network of Transformers》**（名古屋大学 Hamdi & Sasano，2026-12-24） | ✅ **本次新增原生节点与预设** | 原生 `nnt_block` + 同名预设：支持 `rows×cols` 网格、`passes` 同步轮数、共享/独立块、通信子空间通道（缩放拷贝 + 秩一修正，U 零初始化、自/下标量初值 1）、同位置注意力对照通道与无通道消融。参数公式与实例化 meta/实机参数量完全一致，已导出独立工程实测。 | 按论文公式 (1)(2) 实现同步网格递推；硬门控 L0 正则门参数、跨注意力通道对照与时间步逐 token 读取的 parity 变体未内置为下拉项。论文 93.3% 等数字来自专门训练的算法任务；LM 场景论文报告需配合跨层跳连才有增益且训练吞吐低 5–13 倍。 |
 | **BabyLM：纯 Gated DeltaNet 与混合架构**（v1–v3 笔记） | ✅ **本次新增原生节点与预设** | 新增原子中层块 `delta_block`（Gated DeltaNet 门控线性循环注意力，自带残差与固定大小矩阵状态 S，纯 PyTorch 实现，无外部 Triton/FLA 依赖）；新增预设 **`hybrid_delta`（Gated DeltaNet + Softmax MoE 混合）**，专门用于复现笔记里讨论的“线性循环 + Softmax 混合”对比实验骨架。已通过全尺寸 meta 参数核对与 CPU 缩尺前向+反向验证。 | 纯 PyTorch 参考递推实现，教学与原型验证友好；不追求 FLA 融合内核的长序列吞吐。笔记里的 BabyLM 结论也取决于数据配比与训练 FLOPs，工具负责结构与参数对齐。 |
 | **BabyLM 混合架构的任意层配比实验** | ✅ 支持 | 在画布直接拖动 Gated DeltaNet 块与 Transformer/MoE 块混排，或改循环层数、比例、顺序；`origin_layer_id` 留空即为新层（随机初始化或局部继承）。 | 改比例后权重形状若不一致，使用纯新初始化或部分继承（工具会列出继承比例）。 |
 | **局部滑动窗口注意力 / 近窗局部性**（Ledger 近窗思想与长上下文局部窗口讨论） | ✅ **本次新增** | `transformer_block` 的 `mask_mode` 新增 `sliding`，配合新参数 **`window_size`**（默认 128）使用；画布连线与验证均支持。 | 只表达“每个 query 只看最近 W 个 key”的掩码注意力，不包含 Ledger 的“每种 token 最近一次出现的 KV 索引表”。 |

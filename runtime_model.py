@@ -419,6 +419,142 @@ class LoopBlock(nn.Module):
         return x
 
 
+class NNTCellMLP(nn.Module):
+    """无偏置 GELU 两层 MLP（命名对齐 V5 的 up_proj/down_proj 以便形状匹配时继承）。"""
+    def __init__(self, d, inter):
+        super().__init__()
+        self.up_proj = nn.Linear(d, inter, bias=False)
+        self.down_proj = nn.Linear(inter, d, bias=False)
+
+    def forward(self, x):
+        return self.down_proj(F.gelu(self.up_proj(x), approximate="tanh"))
+
+
+class NNTCellBlock(nn.Module):
+    """NNT 单元内的 pre-norm 无偏置 Transformer 块（RMSNorm + 因果 RoPE 自注意力 + GELU MLP）。"""
+    def __init__(self, d, num_heads, head_dim, inter, rms_eps=1e-6, dropout=0.0):
+        super().__init__()
+        self.input_layernorm = RMSNorm(d, eps=rms_eps)
+        self.self_attn = Attention(d, num_heads, num_heads, head_dim, use_qk_norm=False,
+                                   rms_eps=rms_eps, dropout=dropout, mask_mode="causal", window_size=128)
+        self.post_attention_layernorm = RMSNorm(d, eps=rms_eps)
+        self.mlp = NNTCellMLP(d, inter)
+
+    def forward(self, x, position_embeddings=None, attention_mask=None):
+        h = x + self.self_attn(self.input_layernorm(x), position_embeddings, attention_mask, "rope")
+        return h + self.mlp(self.post_attention_layernorm(h))
+
+
+class NNTBlock(nn.Module):
+    """Hamdi & Sasano《Neural Network of Transformers》同步递推网格（公式 1-2）。"""
+
+    def __init__(self, d_in, params, globals_ref=None):
+        super().__init__()
+        from graph_schema import nnt_block_dims, nnt_channel_pairs
+        g = globals_ref or {}
+        nd = nnt_block_dims(params, d_in, g)
+        self.d = nd["d"]
+        self.rows = nd["rows"]
+        self.cols = nd["cols"]
+        self.N = nd["N"]
+        self.passes = nd["passes"]
+        self.share = nd["share"]
+        self.channel_mode = nd["channel_mode"]
+        self.rank = nd["rank"]
+        self.rms_eps = float(g.get("rms_norm_eps", 1e-6) or 1e-6)
+        drop = float(g.get("dropout", 0.0) or 0.0)
+        n_blk = 1 if self.share else self.N
+        self.cell_blocks = nn.ModuleList([
+            NNTCellBlock(self.d, nd["h"], nd["hd"], nd["inter"], rms_eps=self.rms_eps, dropout=drop)
+            for _ in range(n_blk)
+        ])
+        self.in_proj = nn.Linear(nd["d_in"], self.d, bias=False) if nd["d_in"] != self.d else None
+        self.self_w = nn.Parameter(torch.ones(self.N))
+        self.below_w = nn.Parameter(torch.ones(max(0, self.N - self.cols)))
+
+        bot = torch.zeros(self.N, dtype=torch.bool)
+        bot[:self.cols] = True
+        self.register_buffer("bot_mask", bot.view(self.N, 1, 1, 1), persistent=False)
+
+        if self.channel_mode == "subspace":
+            sc_pairs, rk_pairs = nnt_channel_pairs(self.rows, self.cols)
+            self.K_sc = len(sc_pairs)
+            self.K_rk = len(rk_pairs)
+            self.register_buffer("sc_flat_idx", torch.tensor([s * self.N + r for (s, r) in sc_pairs], dtype=torch.long), persistent=False)
+            self.register_buffer("rk_s_idx", torch.tensor([s for (s, r) in rk_pairs], dtype=torch.long), persistent=False)
+            self.register_buffer("rk_r_idx", torch.tensor([r for (s, r) in rk_pairs], dtype=torch.long), persistent=False)
+            self.other_copy = nn.Parameter(torch.zeros(self.K_sc))
+            self.rk_V = nn.Parameter(torch.randn(self.K_rk, self.d, self.rank) * 0.02)
+            self.rk_U = nn.Parameter(torch.zeros(self.K_rk, self.rank, self.d))
+            self.ch_q = None
+        elif self.channel_mode == "attention":
+            self.other_copy = None
+            self.rk_V = None
+            self.rk_U = None
+            self.ch_q = nn.Linear(self.d, self.d, bias=False)
+            self.ch_k = nn.Linear(self.d, self.d, bias=False)
+            self.ch_v = nn.Linear(self.d, self.d, bias=False)
+            self.ch_o = nn.Linear(self.d, self.d, bias=False)
+        else:
+            self.other_copy = None
+            self.rk_V = None
+            self.rk_U = None
+            self.ch_q = None
+        self.out_norm = RMSNorm(self.d, eps=self.rms_eps)
+
+    def _unit_rms(self, h):
+        normed = h * torch.rsqrt(h.float().pow(2).mean(-1, keepdim=True) + self.rms_eps).type_as(h)
+        nz = h.abs().sum(-1, keepdim=True) > 0
+        return torch.where(nz, normed, h)
+
+    def _channel(self, H):
+        N, B, L, d = H.shape
+        if self.channel_mode == "subspace":
+            m = torch.zeros_like(H)
+            if self.K_sc > 0:
+                M_mat = torch.zeros(self.N * self.N, dtype=H.dtype, device=H.device).index_copy(
+                    0, self.sc_flat_idx, self.other_copy.to(H.dtype)
+                ).view(self.N, self.N)
+                m = torch.matmul(M_mat, H.reshape(self.N, B * L * d)).reshape(N, B, L, d)
+            if self.K_rk > 0:
+                hs = H[self.rk_s_idx]
+                proj = torch.einsum("kbld,kdr->kblr", hs, self.rk_V.to(H.dtype))
+                vals = torch.einsum("kblr,krd->kbld", proj, self.rk_U.to(H.dtype))
+                m = m.index_add(0, self.rk_r_idx, vals)
+            return m
+        if self.channel_mode == "attention":
+            Ht = H.permute(1, 2, 0, 3).reshape(B * L, self.N, d)
+            q = self.ch_q(Ht).unsqueeze(1)
+            k = self.ch_k(Ht).unsqueeze(1)
+            v = self.ch_v(Ht).unsqueeze(1)
+            att = F.scaled_dot_product_attention(q, k, v).squeeze(1)
+            out = self.ch_o(att)
+            return out.view(B, L, self.N, d).permute(2, 0, 1, 3).contiguous()
+        return torch.zeros_like(H)
+
+    def forward(self, x, position_embeddings=None, attention_mask=None):
+        B, L, _ = x.shape
+        x_emb = self.in_proj(x) if self.in_proj is not None else x
+        H = x.new_zeros((self.N, B, L, self.d))
+        in_term = self.bot_mask.to(dtype=x.dtype) * x_emb.unsqueeze(0)
+        for _ in range(self.passes):
+            below_term = torch.cat([
+                H.new_zeros((self.cols, B, L, self.d)),
+                self.below_w.view(-1, 1, 1, 1) * H[:self.N - self.cols],
+            ], dim=0) if (self.N - self.cols) > 0 else torch.zeros_like(H)
+            m = self._channel(H)
+            u = self.self_w.view(self.N, 1, 1, 1) * H + below_term + in_term + m
+            if self.share:
+                out = self.cell_blocks[0](u.reshape(self.N * B, L, self.d), position_embeddings, attention_mask).view(self.N, B, L, self.d)
+            else:
+                out = torch.stack([
+                    self.cell_blocks[j](u[j], position_embeddings, attention_mask) for j in range(self.N)
+                ], dim=0)
+            H = self._unit_rms(out)
+        top_mean = H[-self.cols:].mean(dim=0)
+        return self.out_norm(top_mean)
+
+
 class CrossAttnAdapter(nn.Module):
     def __init__(self, hidden_size, context_dim, num_heads=8, gate_init=0.0, rms_eps=1e-6):
         super().__init__()
@@ -869,6 +1005,10 @@ class GraphModel(nn.Module):
                 ig_raw = p.get("inner_graph") or default_loop_inner_graph(d_in)
                 mod = LoopBlock(ig_raw, d_in, num(p.get("loop_count"), 4), p.get("share_weights") is not False,
                                 p.get("add_step_embed") is not False, globals_ref=self.g)
+            elif t == "nnt_block":
+                m_in = self._input_meta(analysis, nid, "hidden")
+                d_in = m_in["dim"] if m_in else num(self.g.get("hidden_size"), 512)
+                mod = NNTBlock(d_in, p, globals_ref=self.g)
             elif t == "delta_block":
                 m_in = self._input_meta(analysis, nid, "hidden")
                 d_in = m_in["dim"] if m_in else num(self.g.get("hidden_size"), 512)
@@ -1076,6 +1216,8 @@ class GraphModel(nn.Module):
                 cmap[nid] = "lm_head"
             elif t == "matrix_block":
                 cmap[nid] = f"matrix_blocks.{nid}"
+            elif t == "nnt_block":
+                cmap[nid] = f"nnt_blocks.{nid}"
             elif t == "delta_block":
                 cmap[nid] = f"delta_blocks.{nid}"
             elif t == "loop_block":
@@ -1153,6 +1295,12 @@ class GraphModel(nn.Module):
                 values[(nid, "out")] = out
             elif t == "loop_block":
                 values[(nid, "out")] = mod(in_v.get("hidden"), 0, pixel_values, audio_mel, timesteps)
+            elif t == "nnt_block":
+                x = in_v.get("hidden")
+                if x is None:
+                    raise RuntimeError(f"节点 {nid} 缺少 hidden 输入（执行图未正确连通）")
+                pos = self._get_rope(mod.cell_blocks[0].self_attn.head_dim, 0, x.shape[1], x.device)
+                values[(nid, "out")] = mod(x, pos, attention_mask)
             elif t == "delta_block":
                 values[(nid, "out")] = mod(in_v.get("hidden"))
             elif t == "matrix_block":
@@ -1710,7 +1858,17 @@ def inherit_weights(model: GraphModel, source, mode="origin", dtype=torch.float1
                 src_prefix = cprefix
             for pname, param in mod.named_parameters(recurse=True):
                 variants = _inner_key_variants(t == "transformer_block", pname)
-                candidates = [f"{src_prefix}.{vp}" for vp in variants] + [f"{cprefix}.{pname}", f"mods.{key}.{pname}"]
+                if t == "nnt_block":
+                    candidates = [f"{cprefix}.{pname}"]
+                    if pname.startswith("cell_blocks.") and p.get("origin_layer_id") not in (None, ""):
+                        parts = pname.split(".", 2)
+                        inner_p = parts[2] if len(parts) == 3 else pname
+                        s_layer = int(p["origin_layer_id"]) if mode == "origin" else model._exec_block_index(nid)
+                        src_cands = [f"model.layers.{s_layer}.{vp}" for vp in _inner_key_variants(True, inner_p)]
+                        candidates.extend(src_cands)
+                    candidates.append(f"{cprefix}.{pname}")
+                else:
+                    candidates = [f"{src_prefix}.{vp}" for vp in variants] + [f"{cprefix}.{pname}"]
                 try_copy(param, candidates, f"{cprefix}.{pname}", f"{cprefix}.{pname}")
 
         for fk, fmod in model.fusions.items():

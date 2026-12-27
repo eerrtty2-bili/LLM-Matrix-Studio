@@ -33,6 +33,7 @@ NODE_EN = {
     "loop_in": ("Loop Body Input (loop_in)", "Entry port inside a loop body: receives hidden passed into each iteration."),
     "loop_out": ("Loop Body Output (loop_out)", "Exit port inside a loop body: output passed to the next iteration."),
     "loop_block": ("Loop Block (Weight-Shared / Recurrent)", "Runs an inner subgraph T times. Share weights across iterations (LoopLM / Universal Transformer style) or independent per-step weights; optional step position encoding."),
+    "nnt_block": ("NNT Cell Network Block", "A rows×cols grid of Transformer cells, each keeping its own per-token state across P passes. Every pass injects input at the bottom row, combines self/below/channel messages, applies a shared (or per-cell) block and rescales to unit RMS. Top row is averaged for read-out (Hamdi & Sasano, Nagoya Univ)."),
     "input_latent": ("Input Source · Latents z_t", "Continuous noisy latent input z_t for diffusion/denoising models (default forward(latents=...))."),
     "timestep_embed": ("Timestep / Step Embedding", "Sinusoidal encoding of diffusion timestep t (or loop step idx) + 2-layer MLP -> [B,1,D], broadcast via residual add or expression."),
     "noise_pred_head": ("Noise Prediction Head (epsilon)", "Projects hidden to noise/latent channels. Pass noise_target to forward for automatic MSE denoising loss. Pair with bidirectional attention + timestep_embed."),
@@ -121,6 +122,15 @@ PARAM_EN = {
     "out_channels": "Output noise channels (blank = input dim)",
 }
 
+PARAM_EN.update({
+    "grid_rows": "Grid layers (rows, paper=8)",
+    "grid_cols": "Cells per layer (cols, paper=8)",
+    "passes": "Synchronous passes P (paper eval=12)",
+    "cell_inter_dim": "Cell GELU MLP inner dim (blank=4D)",
+    "channel_mode": "Cell-to-cell channel mode",
+    "rank": "Rank r of correction maps (paper r=1)",
+})
+
 OPTION_EN = {
     ("ffn_type", "moe"): "MoE (Learned Router)",
     ("ffn_type", "hash_moe"): "Hash MoE (token_id % E)",
@@ -129,6 +139,9 @@ OPTION_EN = {
     ("mask_mode", "causal"): "Causal (autoregressive LLM)",
     ("mask_mode", "bidirectional"): "Bidirectional (Diffusion LM / DiT)",
     ("mask_mode", "sliding"): "Sliding window causal (local attention)",
+    ("channel_mode", "subspace"): "Communication subspace (scaled copies + rank-r)",
+    ("channel_mode", "attention"): "Same-position attention (control)",
+    ("channel_mode", "none"): "No channel (self + below only)",
     ("block_style", "serial"): "Serial residual (standard)",
     ("block_style", "parallel"): "Parallel residual (PaLM style)",
     ("norm_pos", "pre"): "Pre-Norm",
@@ -159,14 +172,21 @@ OPTION_EN = {
     ("rope_mode", "nope"): "NoPE (no positional encoding)",
     ("mode", "mlp"): "MLP: Linear - Act - Linear",
     ("mode", "gated"): "SwiGLU: gate/up multiply - down",
+    ("grid_rows", ""): "Grid layers (rows, paper=8)",
+    ("grid_cols", ""): "Cells per layer (cols, paper=8)",
+    ("passes", ""): "Synchronous passes P (paper eval=12)",
+    ("cell_inter_dim", ""): "Cell GELU MLP inner dim (blank=4D)",
+    ("channel_mode", ""): "Cell-to-cell channel mode",
+    ("rank", ""): "Rank r of correction maps (paper r=1)",
 }
 
 
-PORT_LABEL_EN = {'a': 'a', 'a (x 别名, 主输入)': 'a (x alias, main input)', 'a (主路)': 'a (main branch)', 'a (左操作数)': 'a (left operand)', 'audio_tokens': 'audio_tokens', 'b': 'b', 'b (y 别名, 可选支路)': 'b (y alias, optional branch)', 'b (右操作数)': 'b (right operand)', 'b (支路)': 'b (branch)', 'c (可选第3路)': 'c (optional 3rd input)', 'cond_vec': 'cond_vec', 'context (K/V 外挂特征)': 'context (K/V plugin features)', 'ctx (外挂上下文·可选)': 'ctx (context, optional)', 'hidden': 'hidden', 'hidden (Query 主干)': 'hidden (Query backbone)', 'hidden (主干输入)': 'hidden (backbone input)', 'hidden (从某一层引出)': 'hidden (skip from layer)', 'hidden (可接多条入线)': 'hidden (multi-wire ok)', 'hidden (接最终 norm 后)': 'hidden (after final norm)', 'ids': 'ids', 'ids (可选, 默认 input_ids)': 'ids (optional, input_ids)', 'img_tokens': 'img_tokens', 'in': 'in', 'logits': 'logits', 'main (文本主干)': 'main (text backbone)', 'mel': 'mel', 'mel (可选, 默认 audio_mel)': 'mel (optional, audio_mel)', 'noise_pred': 'noise_pred', 'out': 'out', 'pixels': 'pixels', 'pixels (可选, 默认 pixel_values)': 'pixels (optional, pixel_values)', 'prefix (外挂 token 序列)': 'prefix (plugin token sequence)', 'z_t': 'z_t', 'z_t (可选, 默认 latents)': 'z_t (optional, latents)'}
+PORT_LABEL_EN = {'hidden (嵌入输入 x)': 'hidden (embedded input x)', 'a': 'a', 'a (x 别名, 主输入)': 'a (x alias, main input)', 'a (主路)': 'a (main branch)', 'a (左操作数)': 'a (left operand)', 'audio_tokens': 'audio_tokens', 'b': 'b', 'b (y 别名, 可选支路)': 'b (y alias, optional branch)', 'b (右操作数)': 'b (right operand)', 'b (支路)': 'b (branch)', 'c (可选第3路)': 'c (optional 3rd input)', 'cond_vec': 'cond_vec', 'context (K/V 外挂特征)': 'context (K/V plugin features)', 'ctx (外挂上下文·可选)': 'ctx (context, optional)', 'hidden': 'hidden', 'hidden (Query 主干)': 'hidden (Query backbone)', 'hidden (主干输入)': 'hidden (backbone input)', 'hidden (从某一层引出)': 'hidden (skip from layer)', 'hidden (可接多条入线)': 'hidden (multi-wire ok)', 'hidden (接最终 norm 后)': 'hidden (after final norm)', 'ids': 'ids', 'ids (可选, 默认 input_ids)': 'ids (optional, input_ids)', 'img_tokens': 'img_tokens', 'in': 'in', 'logits': 'logits', 'main (文本主干)': 'main (text backbone)', 'mel': 'mel', 'mel (可选, 默认 audio_mel)': 'mel (optional, audio_mel)', 'noise_pred': 'noise_pred', 'out': 'out', 'pixels': 'pixels', 'pixels (可选, 默认 pixel_values)': 'pixels (optional, pixel_values)', 'prefix (外挂 token 序列)': 'prefix (plugin token sequence)', 'z_t': 'z_t', 'z_t (可选, 默认 latents)': 'z_t (optional, latents)'}
 
 def get_specs_en():
     out = copy.deepcopy(NODE_SPECS)
     for t, spec in out.items():
+
         for port_list_key in ("inputs", "outputs"):
             for pdef in spec.get(port_list_key, []) or []:
                 lbl = pdef.get("label")
@@ -191,6 +211,11 @@ def get_specs_en():
                 elif k == "intermediate_size":
                     hint_en = "Used in dense mode; blank follows global"
                 f["hint"] = hint_en or "Adjust value and press Enter / blur to apply"
+            if t == "nnt_block":
+                if k == "share_weights":
+                    f["label"] = "All cells share one Transformer block"
+                elif k == "hidden_size":
+                    f["label"] = "Cell width D (blank = input dim)"
             for o in f.get("options") or []:
                 key = (f["key"], str(o["value"]))
                 if key in OPTION_EN:

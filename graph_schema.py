@@ -442,6 +442,30 @@ NODE_SPECS.update({
             {"key": "add_step_embed", "label": "加步序位置编码 (共享权重时推荐)", "type": "boolean", "default": True},
         ],
     },
+    "nnt_block": {
+        "label": "NNT 单元网络块 (Neural Network of Transformers)",
+        "category": "backbone", "color": "#fb923c",
+        "desc": "名古屋大学 NNT：rows×cols 个 Transformer 单元网格，每个单元保留独立 token 状态，迭代 passes 轮；每轮底部注入输入，单元汇总自身/下层/通道消息后过共享(或独立)块并做无参数 RMS 重缩放，顶层取平均。对应 Hamdi & Sasano 2026。",
+        "inputs": [{"id": "hidden", "label": "hidden (嵌入输入 x)", "side": "top", "required": True}],
+        "outputs": [{"id": "out", "label": "out", "side": "bottom"}],
+        "params": [
+            {"key": "hidden_size", "label": "隐藏宽度 D (留空跟随输入)", "type": "number", "nullable": True, "default": None},
+            {"key": "grid_rows", "label": "网格层数 rows (论文主模型 8)", "type": "number", "default": 4},
+            {"key": "grid_cols", "label": "每层单元数 cols (论文主模型 8)", "type": "number", "default": 4},
+            {"key": "passes", "label": "同步迭代轮数 passes P (需 ≥ 层数，论文 12)", "type": "number", "default": 8},
+            {"key": "num_heads", "label": "单元内注意力头数", "type": "number", "default": 4},
+            {"key": "head_dim", "label": "每头维度 head_dim (留空=D/heads)", "type": "number", "nullable": True, "default": None},
+            {"key": "cell_inter_dim", "label": "单元 GELU MLP 中间维 (留空=4D)", "type": "number", "nullable": True, "default": None},
+            {"key": "share_weights", "label": "所有单元共享同一个 Transformer 块", "type": "boolean", "default": True},
+            {"key": "channel_mode", "label": "单元间通信通道模式", "type": "select", "default": "subspace", "options": [
+                {"value": "subspace", "label": "通信子空间 (缩放拷贝 + 秩一修正，论文主模型)"},
+                {"value": "attention", "label": "同位置注意力通道 (论文对照组)"},
+                {"value": "none", "label": "无跨单元通道 (仅自身+下层，消融)"},
+            ]},
+            {"key": "rank", "label": "秩一修正的秩 r (论文 r=1)", "type": "number", "default": 1},
+            {"key": "origin_layer_id", "label": "继承源权重层号 origin_layer_id (留空=新层)", "type": "number", "nullable": True, "default": None},
+        ],
+    },
     "input_latent": {
         "label": "输入源 · 连续潜变量/噪声 z_t", "category": "input", "color": "#38bdf8",
         "desc": "扩散/连续序列模型的输入噪声 latent z_t（默认取 forward(latents=...)）。",
@@ -480,6 +504,76 @@ def matrix_block_dims(params, m_in_dim, g):
         ratio = flt(params.get("expand_ratio"), 2.0)
         d_mid = max(1, int(round(d_in * ratio)))
     return d_in, d_mid, max(1, d_out)
+
+
+def nnt_block_dims(params, d_in, g):
+    d_in = max(2, int(d_in or g.get("hidden_size") or 512))
+    p = params or {}
+    d = num(p.get("hidden_size"), d_in) if p.get("hidden_size") not in (None, "") else d_in
+    rows = max(1, min(num(p.get("grid_rows"), 4), 16))
+    cols = max(1, min(num(p.get("grid_cols"), 4), 16))
+    N = rows * cols
+    passes = max(1, min(num(p.get("passes"), 8), 64))
+    h = max(1, min(num(p.get("num_heads"), 4), 32))
+    raw_hd = p.get("head_dim") if p.get("head_dim") not in (None, "") else (d // max(h, 1))
+    hd = max(2, (max(2, num(raw_hd, max(2, d // h))) // 2) * 2)
+    inter = num(p.get("cell_inter_dim"), 4 * d) if p.get("cell_inter_dim") not in (None, "") else 4 * d
+    inter = max(1, inter)
+    share = p.get("share_weights") is not False
+    cm = p.get("channel_mode") or "subspace"
+    if cm not in ("subspace", "attention", "none"):
+        cm = "subspace"
+    rank = max(1, min(num(p.get("rank"), 1), 16))
+    return {"d": d, "d_in": d_in, "rows": rows, "cols": cols, "N": N, "passes": passes,
+            "h": h, "hd": hd, "inter": inter, "share": share, "channel_mode": cm, "rank": rank}
+
+
+def nnt_channel_pairs(rows, cols):
+    """返回缩放拷贝有向对列表与秩一修正有向对列表，元素均为 (sender_i, receiver_j)，顺序确定。"""
+    N = rows * cols
+    sc_pairs = []
+    rk_pairs = []
+    for j in range(N):
+        rj, cj = divmod(j, cols)
+        below_j = (j - cols) if rj > 0 else -1
+        for i in range(N):
+            ri = i // cols
+            if i != j and i != below_j:
+                sc_pairs.append((i, j))
+            if i != j and abs(ri - rj) <= 1:
+                rk_pairs.append((i, j))
+    return sc_pairs, rk_pairs
+
+
+def nnt_cell_params(d, h, hd, inter):
+    attn = d * h * hd * 4  # q, k, v, o 无偏置 Linear（MHA: kvh=h）
+    norms = 2 * d
+    mlp = 2 * d * inter     # GELU MLP 两层无偏置
+    return attn + norms + mlp
+
+
+def nnt_block_param_calc(params, m_in_dim, g):
+    nd = nnt_block_dims(params, m_in_dim, g)
+    d, N, cols = nd["d"], nd["N"], nd["cols"]
+    cell_p = nnt_cell_params(d, nd["h"], nd["hd"], nd["inter"])
+    blocks_p = cell_p * (1 if nd["share"] else N)
+    rec_p = N + (N - cols)  # self_w (N) + below_w (N - cols)
+    cm = nd["channel_mode"]
+    extra_c = {"K_sc": 0, "K_rk": 0}
+    if cm == "subspace":
+        sc_pairs, rk_pairs = nnt_channel_pairs(nd["rows"], nd["cols"])
+        k_sc, k_rk = len(sc_pairs), len(rk_pairs)
+        chan_p = k_sc + 2 * k_rk * d * nd["rank"]
+        extra_c.update({"K_sc": k_sc, "K_rk": k_rk})
+    elif cm == "attention":
+        chan_p = 4 * d * d
+    else:
+        chan_p = 0
+    in_p = d * nd["d_in"] if nd["d_in"] != d else 0
+    out_p = d
+    total = blocks_p + rec_p + chan_p + in_p + out_p
+    active = cell_p * N * nd["passes"]
+    return total, active, dict(nd, cell_params=cell_p, **extra_c)
 
 
 def matrix_block_params(params, m_in_dim, g):
@@ -1357,6 +1451,25 @@ def analyze_graph(graph):
             ns.update(params_total=pt, params_trainable=pt, active_params=act_p,
                       extra={"T": T, "share_weights": share, "inner_params": inner_p})
             out_meta[nid]["out"] = meta("hidden", d, m_in["seq"] if m_in else None, m_in["modality"] if m_in else "text", m_in["prefix_len"] if m_in else 0, m_in["suffix_len"] if m_in else 0)
+        elif t == "nnt_block":
+            m_in = first_in(nid, "hidden")
+            d_in = m_in["dim"] if m_in else num(g["hidden_size"])
+            hd_raw = p.get("head_dim")
+            if hd_raw not in (None, "") and num(hd_raw, 2) % 2 != 0:
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": "NNT 单元的 head_dim 需为偶数以兼容 RoPE"})
+            if num(p.get("grid_rows"), 4) < 1 or num(p.get("grid_cols"), 4) < 1:
+                issues.append({"level": "error", "node_id": nid, "edge_id": None, "message": "NNT 网格行数与列数必须 ≥ 1"})
+            p_n = max(1, num(p.get("passes"), 8))
+            r_n = max(1, num(p.get("grid_rows"), 4))
+            if p_n < r_n:
+                issues.append({"level": "warning", "node_id": nid, "edge_id": None, "message": f"NNT 迭代轮数 passes ({p_n}) 小于网格层数 ({r_n})，信号尚未传到顶层单元，建议 passes ≥ rows（论文 8×8 用 12 轮）"})
+            pt, act_p, nx = nnt_block_param_calc(p, d_in, g)
+            ns.update(params_total=pt, params_trainable=pt, active_params=act_p,
+                      extra={"N": nx["N"], "passes": nx["passes"], "share_weights": nx["share"],
+                             "cell_params": nx["cell_params"], "channel_mode": nx["channel_mode"],
+                             "K_sc": nx["K_sc"], "K_rk": nx["K_rk"], "inner_params": nx["cell_params"]})
+            seq_out = m_in["seq"] if m_in else None
+            out_meta[nid]["out"] = meta("hidden", nx["d"], seq_out, "text")
         elif t == "input_latent":
             c = num(p.get("latent_channels"), 64)
             out_meta[nid]["out"] = meta("latent", c, None, "context")
@@ -1418,7 +1531,7 @@ def analyze_graph(graph):
     total_params = sum(node_stats[nid]["params_total"] for nid in node_stats)
     trainable_params = sum(node_stats[nid]["params_trainable"] for nid in node_stats)
     frozen_params = total_params - trainable_params
-    active_params = sum(node_stats[nid]["active_params"] for nid in node_stats if nodes[nid]["type"] in ("transformer_block", "matrix_block", "loop_block", "rms_norm", "layer_norm", "cross_attn_adapter", "merge_add", "linear_proj", "conv1d_seq", "expr_node", "binary_op"))
+    active_params = sum(node_stats[nid]["active_params"] for nid in node_stats if nodes[nid]["type"] in ("transformer_block", "matrix_block", "loop_block", "nnt_block", "rms_norm", "layer_norm", "cross_attn_adapter", "merge_add", "linear_proj", "conv1d_seq", "expr_node", "binary_op"))
 
     edge_info = {}
     for eid, e in edges.items():

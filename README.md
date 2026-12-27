@@ -19,7 +19,7 @@ Matrix Studio is an open-source **graphical-programming-style LLM / MoE architec
 It grew out of the [Nightmare](https://github.com/eerrtty2-bili/NightmareV5) / [MiniMind](https://github.com/jingyaogong/minimind) ecosystem. **The UI defaults to pure English**; click **`中文`** in the top-right of the header to switch to pure Chinese (source-level i18n, zero mixed-language clutter; your choice is remembered).
 
 - **First-principles clean UI**: only 3 right-hand tabs (**Inspect / Verify / Export**), File/Tools dropdown menus, an accordion block palette, progressive parameter disclosure, and a collapsible 3-step onboarding pill — no wall of buttons.
-- **14 presets** including Gated DeltaNet + Softmax MoE hybrid, LoopLM weight-shared loops, masked diffusion LMs, latent DiT denoisers, and multimodal vision/audio/MTP/motion-bridge setups.
+- **15 presets** including NNT cell networks, Gated DeltaNet + Softmax MoE hybrid, LoopLM weight-shared loops, masked diffusion LMs, latent DiT denoisers, and multimodal vision/audio/MTP/motion-bridge setups.
 - **Paper/architecture fit notes**: see [docs/architecture_adaptation.md](docs/architecture_adaptation.md) (in Chinese) for an honest breakdown of what layer-graph editing supports vs KV-cache runtime strategies vs training/storage infrastructure. Promo posts and copy: [docs/promo_copy_en.md](docs/promo_copy_en.md) · [中文推广文案](docs/promo_copy.md).
 
 ---
@@ -97,6 +97,17 @@ A reusable two/three-matrix block with explicit width control:
 Explicit sources (`input_ids`, pixels, mel, `latents`), LayerNorm, RMSNorm, activations, Dropout, Temporal Conv1D, binary ops (`matmul` etc.), merges, and a **safe AST-whitelisted Tensor Expression node** (`a`, `b`, `c`, scalars `p0..p2`, `torch`, `F`, `math` — no imports, `open`, dunder access, lambdas, or comprehensions).
 
 ---
+
+
+### Neural Network of Transformers (NNT) — 64 communicating cells sharing one block
+
+![NNT block in Matrix Studio](docs/images/nnt_ui_en.png)
+
+Added native support for **NNT (Neural Network of Transformers)** by Hamdi & Sasano (Nagoya University, Dec 2026) — the architecture where a grid of Transformer cells keeps separate per-token states, runs `passes` synchronous rounds, and exchanges messages through learned linear channels instead of a single recurrent residual stream:
+
+- Native **`nnt_block`** node and preset **`NNT · Neural Network of Transformers`** (15 presets total): tune grid `rows × cols`, `passes P` (keep `passes ≥ rows` so the bottom-up wave reaches the top row — tool warns you otherwise), `share_weights` (one shared block vs independent per-cell blocks) and `channel_mode` (**communication subspace**: scaled copies + rank-r maps with zero-init U; **same-position attention** control; **no-channel** ablation).
+- Canvas cards draw the cell grid directly; Inspect shows link counts and Eq. (1–2) topology; Verify checks exact meta parameter count plus scaled CPU forward/backward, and exported checkpoints/standalone PyTorch projects support it out of the box.
+- Parameter math matches paper Eq. (1–2) with clean parameters (cell block = 3,104 params at d=16, FFN=4d, matching the paper's per-block figure; total omits the paper's retained unused hard-concrete gate placeholders). Tooling reproduces the structure, not the paper's reported training compute or task scores — NNT training throughput on LM was reported 5–13× lower by the authors.
 
 ## MoE Expert Inspection & Live Router Test
 

@@ -161,6 +161,18 @@ def make_scaled_graph(graph, cap_hidden=128, cap_vocab=2048):
                 p["proj_hidden"] = 64
             if p.get("projector_out") not in (None, ""):
                 p["projector_out"] = f(p["projector_out"])
+        elif t == "nnt_block":
+            if p.get("hidden_size") not in (None, ""):
+                p["hidden_size"] = f(p["hidden_size"])
+            p["grid_rows"] = max(1, min(int(p.get("grid_rows") or 4), 3))
+            p["grid_cols"] = max(1, min(int(p.get("grid_cols") or 4), 3))
+            p["passes"] = max(1, min(int(p.get("passes") or 4), 4))
+            p["num_heads"] = max(1, min(int(p.get("num_heads") or 4), 4))
+            if p.get("head_dim") not in (None, ""):
+                hd_s = min(int(p["head_dim"]), 32)
+                p["head_dim"] = max(2, hd_s - hd_s % 2)
+            if p.get("cell_inter_dim") not in (None, ""):
+                p["cell_inter_dim"] = max(16, min(int(p["cell_inter_dim"]), 128))
         elif t == "delta_block":
             if p.get("hidden_size") not in (None, ""):
                 p["hidden_size"] = f(p["hidden_size"])
